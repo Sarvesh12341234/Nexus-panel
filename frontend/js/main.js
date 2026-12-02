@@ -132,6 +132,15 @@ let openFileSignature = '';
 const fileLayoutModes = ['default', 'windows', 'linux', 'advanced'];
 let fileLayoutMode = fileLayoutModes.includes(localStorage.getItem('nexusFileLayout')) ? localStorage.getItem('nexusFileLayout') : 'default';
 let fileClipboard = { mode: '', paths: [], serverId: null };
+// Tracked from pointer events so the refresh loop never needs a ":hover" query.
+let filePointerInside = false;
+const fileSortModes = ['name-asc', 'name-desc', 'date-desc', 'date-asc', 'size-desc', 'size-asc', 'type-asc'];
+let fileSortMode = fileSortModes.includes(localStorage.getItem('nexusFileSort'))
+  ? localStorage.getItem('nexusFileSort')
+  : 'name-asc';
+window.__fileSortMode = () => fileSortMode;
+// Last rendered folder/search payload, reused when only the sort order changes.
+let fileEntriesCache = [];
 let currentUpload = { path: '', size: 0, paused: false, canceled: false };
 let uploadProgressBroadcast = { timer: 0, pending: null, lastSentAt: 0 };
 let consoleStickToBottom = true;
@@ -1278,6 +1287,16 @@ function apiCacheKey(path, options = {}) {
 async function api(path, options = {}) {
   const { timeoutMs = 0, cacheTtlMs = 0, ...fetchOptions } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
+  // Callers occasionally pass a plain object body; fetch would stringify that
+  // to "[object Object]" and the JSON route would answer 400.
+  if (fetchOptions.body && typeof fetchOptions.body === 'object'
+    && typeof fetchOptions.body.pipe !== 'function'
+    && !(fetchOptions.body instanceof Blob)
+    && !(fetchOptions.body instanceof ArrayBuffer)
+    && !(fetchOptions.body instanceof FormData)
+    && !(fetchOptions.body instanceof URLSearchParams)) {
+    fetchOptions.body = JSON.stringify(fetchOptions.body);
+  }
   // Requests with a caller-owned signal must not share an in-flight fetch:
   // canceling an older search would also cancel a newer identical search.
   const key = fetchOptions.signal ? '' : apiCacheKey(path, options);
@@ -1362,6 +1381,8 @@ async function api(path, options = {}) {
   finally { if (key && apiInFlight.get(key) === request) apiInFlight.delete(key); }
 }
 
+/** Drop cached GET responses, optionally only those whose key contains `prefix`. */
+// eslint-disable-next-line no-unused-vars -- public helper for future callers
 function invalidateApiCache(prefix = '') {
   for (const key of apiCache.keys()) if (!prefix || key.includes(prefix)) apiCache.delete(key);
 }
@@ -1566,6 +1587,55 @@ async function renderUploadSessions() {
   `).join('');
   // The upload panel is not part of the customizable layout regions, so a
   // global layout rescan here would only cost main-thread time.
+}
+
+function sortFileEntries(entries = []) {
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const [field, order] = String(fileSortMode).split('-');
+  const factor = order === 'desc' ? -1 : 1;
+  return [...entries].sort((left, right) => {
+    // Folders always stay grouped above files so navigation stays predictable.
+    if (left.type !== right.type) return left.type === 'directory' ? -1 : 1;
+    if (field === 'size') return ((Number(left.size) || 0) - (Number(right.size) || 0)) * factor || collator.compare(left.name, right.name);
+    if (field === 'date') return ((Number(left.modifiedAt) || 0) - (Number(right.modifiedAt) || 0)) * factor || collator.compare(left.name, right.name);
+    if (field === 'type') return collator.compare(fileTypeLabel(left), fileTypeLabel(right)) || collator.compare(left.name, right.name);
+    return collator.compare(left.name, right.name) * factor;
+  });
+}
+
+function renderFilePathBreadcrumbs(folderPath = '') {
+  const nav = elements.filePathLabel;
+  if (!nav) return;
+  const crumbs = [{ name: '/', path: '' }];
+  let accumulated = '';
+  for (const part of String(folderPath || '').split('/').filter(Boolean)) {
+    accumulated = accumulated ? `${accumulated}/${part}` : part;
+    crumbs.push({ name: part, path: accumulated });
+  }
+  nav.innerHTML = crumbs.map((crumb, index) => `${index ? '<span class="file-path-sep" aria-hidden="true">/</span>' : ''}<button type="button" data-action="file-open-crumb" data-file-path="${escapeHtml(crumb.path)}" title="${escapeHtml(`/${crumb.path}`)}"${index === crumbs.length - 1 ? ' aria-current="page"' : ''}>${escapeHtml(crumb.name)}</button>`).join('');
+}
+
+function updateFileStatusBar(entries = fileEntriesCache) {
+  const bar = document.querySelector('#fileStatusBar');
+  if (!bar) return;
+  const selected = selectedFilePaths().length;
+  if (!entries.length && !selected) {
+    bar.hidden = true;
+    bar.textContent = '';
+    return;
+  }
+  const folders = entries.filter((entry) => entry?.type === 'directory').length;
+  const files = entries.length - folders;
+  const totalBytes = entries.reduce((sum, entry) => sum + (entry?.type === 'file' ? Number(entry.size) || 0 : 0), 0);
+  const parts = [
+    `<strong>${entries.length}</strong> item${entries.length === 1 ? '' : 's'}`,
+    `${folders} folder${folders === 1 ? '' : 's'}`,
+    `${files} file${files === 1 ? '' : 's'}`,
+    formatBytes(totalBytes),
+  ];
+  if (selected) parts.push(`<strong>${selected}</strong> selected`);
+  bar.innerHTML = parts.map((part) => `<span>${part}</span>`).join('');
+  bar.hidden = false;
 }
 
 function selectedFilePaths() {
@@ -2046,10 +2116,19 @@ function renderStats() {
   if (elements.ownerAssignLabel && elements.ownerUserSelect) {
     const owner = state.user?.role === 'owner';
     elements.ownerAssignLabel.hidden = !owner;
-    elements.ownerUserSelect.innerHTML = '<option value="__everyone__">Everyone</option><option value="">Owner only</option>' + (state.users || [])
-      .filter((user) => user.role !== 'owner')
-      .map((user) => `<option value="${user.id}">${escapeHtml(user.name)} · ${escapeHtml(user.email)}</option>`)
-      .join('');
+    const select = elements.ownerUserSelect;
+    const assignable = (state.users || []).filter((user) => user.role !== 'owner');
+    // renderStats() runs on every live status change. Rewriting this <select>
+    // while it is open closed the dropdown and discarded the user's choice.
+    const signature = assignable.map((user) => `${user.id}:${user.name}:${user.email}`).join('|');
+    if (select.dataset.assignSignature !== signature) {
+      select.dataset.assignSignature = signature;
+      const previous = select.value;
+      select.innerHTML = '<option value="__everyone__">Everyone</option><option value="">Owner only</option>' + assignable
+        .map((user) => `<option value="${user.id}">${escapeHtml(user.name)} · ${escapeHtml(user.email)}</option>`)
+        .join('');
+      select.value = [...select.options].some((option) => option.value === previous) ? previous : '__everyone__';
+    }
   }
 }
 
@@ -2738,12 +2817,34 @@ function renderConsoleMetrics(server, serverMetrics) {
   while (history.length > 36) history.shift();
   state.metricHistory[server.id] = history;
 
-  elements.consoleMetrics.innerHTML = `
-    ${metricCard('Server CPU', serverCpuLabel, serverMetrics?.cpuPercent || 0, history, 'serverCpu')}
-    ${metricCard('Server RAM', `${serverMetrics?.status === 'online' ? `${formatBytes(serverUsedBytes)} / ${formatBytes(serverLimitBytes)}` : 'Offline'}`, serverRamPercent, history, 'serverRam')}
-    ${metricCard('Players', `${serverMetrics ? serverMetrics.playerCount : 0}`, Math.min(100, (serverMetrics?.playerCount || 0) * 8), history, 'players')}
-    ${metricCard('Uptime', formatUptime(serverMetrics.startedAt), serverMetrics.status === 'online' ? 100 : 0, history, 'uptime')}
-  `;
+  const cards = [
+    { key: 'serverCpu', label: 'Server CPU', value: serverCpuLabel, percent: serverMetrics?.cpuPercent || 0 },
+    { key: 'serverRam', label: 'Server RAM', value: serverMetrics?.status === 'online' ? `${formatBytes(serverUsedBytes)} / ${formatBytes(serverLimitBytes)}` : 'Offline', percent: serverRamPercent },
+    { key: 'players', label: 'Players', value: `${serverMetrics ? serverMetrics.playerCount : 0}`, percent: Math.min(100, (serverMetrics?.playerCount || 0) * 8) },
+    { key: 'uptime', label: 'Uptime', value: formatUptime(serverMetrics.startedAt), percent: serverMetrics.status === 'online' ? 100 : 0 },
+  ];
+  const metricsBox = elements.consoleMetrics;
+  // Replace the whole block only when the card set changes. Re-creating the
+  // four cards and 144 sparkline bars every second restarted their CSS
+  // transitions (visible flicker) and burned main-thread time while the
+  // console scrolled.
+  if (metricsBox.dataset.metricsServer !== String(server.id) || metricsBox.children.length !== cards.length) {
+    metricsBox.dataset.metricsServer = String(server.id);
+    metricsBox.innerHTML = cards.map((card) => metricCard(card.label, card.value, card.percent, history, card.key)).join('');
+    return;
+  }
+  cards.forEach((card, index) => {
+    const node = metricsBox.children[index];
+    if (!node) return;
+    const valueNode = node.querySelector('.metric-head strong');
+    if (valueNode && valueNode.textContent !== card.value) valueNode.textContent = card.value;
+    const bar = node.querySelector('.metric-bar i');
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, Math.round(Number(card.percent) || 0)))}%`;
+    const sparkBars = node.querySelectorAll('.metric-spark i');
+    for (let i = 0; i < sparkBars.length && i < history.length; i += 1) {
+      sparkBars[i].style.height = `${Math.max(8, Math.min(100, Number(history[i][card.key]) || 0))}%`;
+    }
+  });
 }
 
 function metricCard(label, value, percent, history, key) {
@@ -2862,7 +2963,10 @@ async function renderFiles() {
   const serverRunning = server.status === 'online';
   const liveNotice = document.querySelector('#fileLiveNotice');
   if (liveNotice) liveNotice.hidden = !serverRunning;
-  if (elements.filePathLabel) elements.filePathLabel.textContent = query ? `Search: ${query}` : `/${data.path || ''}`;
+  if (elements.filePathLabel) {
+    if (query) elements.filePathLabel.textContent = `Search: ${query}`;
+    else renderFilePathBreadcrumbs(data.path || '');
+  }
   if (data.results) {
     if (elements.fileEditor) elements.fileEditor.hidden = true;
     if (elements.filePreview) elements.filePreview.hidden = true;
@@ -2888,6 +2992,11 @@ async function renderFiles() {
   }
   if (data.type === 'file') {
     elements.fileList.innerHTML = '';
+    const emptyStatus = document.querySelector('#fileStatusBar');
+    if (emptyStatus) {
+      emptyStatus.hidden = true;
+      emptyStatus.textContent = '';
+    }
     if (data.editable) {
       if (elements.filePreview) elements.filePreview.hidden = true;
       if (elements.fileEditor) {
@@ -2986,6 +3095,9 @@ function fileEntryMarkup(entry, selectedPaths) {
 function renderFileEntries(entries = [], emptyText = 'Folder is empty. Create a file or paste config here.') {
   const list = elements.fileList;
   if (!list) return;
+  fileEntriesCache = Array.isArray(entries) ? entries : [];
+  entries = sortFileEntries(fileEntriesCache);
+  updateFileStatusBar(entries);
   const scrollTop = list.scrollTop;
   const selectedPaths = new Set(selectedFilePaths());
   const active = document.activeElement;
@@ -2996,7 +3108,12 @@ function renderFileEntries(entries = [], emptyText = 'Folder is empty. Create a 
   const focusedScrollTop = active?.scrollTop || 0;
   const existingRows = new Map([...list.querySelectorAll('[data-file-row]')].map((row) => [row.dataset.fileRow, row]));
   const seen = new Set();
+  // Reuse the DOM only when both the metadata AND the order are unchanged;
+  // otherwise a re-sort/rename would keep the stale visual order.
+  const existingOrder = [...existingRows.keys()].join('\n');
+  const wantedOrder = entries.map((entry) => String(entry?.path || '')).join('\n');
   const signatureMatches = entries.length === existingRows.size
+    && existingOrder === wantedOrder
     && entries.every((entry) => {
       const current = existingRows.get(String(entry?.path || ''));
       return current && current.dataset.entrySignature === fileEntrySignature(entry);
@@ -3527,10 +3644,18 @@ document.addEventListener('submit', async (event) => {
       const liveToolCalls = assistantRow.querySelector('#aiLiveToolCalls');
       const liveText = assistantRow.querySelector('#aiLiveText');
       const toolCallNodes = new Map();
-      const scrollToBottom = () => { if (messagesContainer) messagesContainer.scrollTop = messagesContainer.scrollHeight; };
-      const setStatus = (label) => {
-        if (!liveStatus) return;
-        liveStatus.innerHTML = `<div class="ai-thinking-indicator"><div class="ai-thinking-dots"><span></span><span></span><span></span></div><span class="ai-thinking-text">${escapeHtml(label)}</span></div>`;
+      // Only follow the stream while the reader is already at the bottom. Forcing
+      // scrollTop on every delta made the chat unusable: scrolling up to read
+      // earlier messages snapped straight back down on the next token.
+      const nearBottom = () => {
+        const box = messagesContainer;
+        if (!box) return false;
+        return box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+      };
+      const scrollToBottom = (force = false) => {
+        if (!messagesContainer) return;
+        if (!force && !nearBottom()) return;
+        messagesContainer.scrollTop = messagesContainer.scrollHeight;
       };
       const hideStatus = () => { if (liveStatus) liveStatus.hidden = true; };
       const appendThinking = (chunk) => {
@@ -3545,6 +3670,10 @@ document.addEventListener('submit', async (event) => {
         scrollToBottom();
       };
       let streamedText = '';
+      // Reasoning deltas are buffered here. Without this the first reasoning
+      // chunk threw "streamedThinking is not defined" and aborted the whole
+      // AI request halfway through streaming its answer.
+      let streamedThinking = '';
       const upsertToolCall = (data, running) => {
         let node = toolCallNodes.get(data.id);
         if (!node) {
@@ -4691,10 +4820,6 @@ function shellScrollTargets() {
   };
 }
 
-function saveShellScroll() {
-  state.shellScroll = currentShellScroll();
-}
-
 function currentShellScroll() {
   const { sidebar, nav } = shellScrollTargets();
   return {
@@ -4807,48 +4932,19 @@ function formatConsoleLine(line) {
   ));
 }
 
-function formatBackupDate(timestamp) {
-  return formatPanelDate(timestamp, { seconds: false });
-}
-
-function formatBackupDisplayName(filename) {
-  if (!filename) return 'Unknown';
-
-  const name = filename.replace(/\.zip$/, '');
-
-  const parts = name.split('--');
-  if (parts.length === 2) {
-    const [datePart, timePart] = parts;
-    const dateSegments = datePart.split('-');
-    const timeSegments = timePart.split('-');
-
-    const day = dateSegments[dateSegments.length - 3] || '';
-    const month = dateSegments[dateSegments.length - 2] || '';
-    const year = dateSegments[dateSegments.length - 1] || '';
-
-    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const monthName = monthNames[parseInt(month) - 1] || month;
-
-    const hour = timeSegments[0] || '';
-    const minute = timeSegments[1] || '';
-    const ampm = timeSegments[2] || '';
-
-    return `${monthName} ${parseInt(day)}, ${year} | ${parseInt(hour)}:${minute} ${ampm}`;
-  }
-
-  return name;
-}
-
 function startRefreshLoop() {
   window.clearInterval(state.refreshTimer);
   window.clearInterval(state.consoleFastTimer);
   state.consoleFastTimer = window.setInterval(() => {
-    if (!state.user || !uiPreferences.liveRefresh || state.activeView !== 'console') return;
+    if (!state.user || !uiPreferences.liveRefresh || state.activeView !== 'console' || document.hidden) return;
     if (state.consoleStream && state.consoleStreamReady) return;
     renderConsole({ force: true }).catch(() => {});
   }, 750);
   state.refreshTimer = window.setInterval(() => {
-    if (!state.user || !uiPreferences.liveRefresh) return;
+    // A hidden tab should never keep hammering the panel API: browsers throttle
+    // timers in background tabs, and the queued responses only cause jank on
+    // return. Work resumes on the visibilitychange handler below.
+    if (!state.user || !uiPreferences.liveRefresh || document.hidden) return;
     const liveBusy = state.servers.some((server) => server.installStatus === 'installing') || state.settings?.updateStatus?.running;
     const now = Date.now();
     const dueStatus = now - state.statusRefreshAt > (liveBusy ? 500 : 1500);
@@ -4873,7 +4969,7 @@ function startRefreshLoop() {
     const userEditingOrInteracting = document.activeElement?.matches?.('input, textarea, select, button, summary, [contenteditable="true"]');
     const activelyScrolling = now - state.lastUserScrollAt < 1800;
     const fileSearchActive = state.activeView === 'files' && Boolean(fileSearchQuery.trim());
-    const fileListHovered = document.querySelector('.file-list:hover, .file-row:hover');
+    const fileListHovered = filePointerInside;
     const fileListFocused = document.activeElement?.closest?.('.file-list, .file-row, .file-editor, .file-preview');
     const isFilesView = state.activeView === 'files';
     if (state.activeView === 'tebex') return;
@@ -4908,6 +5004,15 @@ document.addEventListener('scroll', (event) => {
     state.lastUserScrollAt = Date.now();
   }
 }, { passive: true, capture: true });
+
+// Returning to the tab should not wait for the next poll tick.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !state.user) return;
+  state.statusRefreshAt = 0;
+  state.sectionRefreshAt = 0;
+  state.uploadRefreshAt = 0;
+  if (state.activeView === 'console') renderConsole({ force: true }).catch(() => {});
+});
 
 elements.loginForm.addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -5031,6 +5136,47 @@ elements.fileUploadInput.addEventListener('change', async () => {
   }
 });
 
+// Sorting is a view-only preference: re-rendering cached rows keeps the API
+// round trip out of the loop and preserves the current selection.
+const fileSortSelect = document.querySelector('#fileSort');
+if (fileSortSelect) {
+  fileSortSelect.value = fileSortMode;
+  fileSortSelect.addEventListener('change', () => {
+    fileSortMode = fileSortModes.includes(fileSortSelect.value) ? fileSortSelect.value : 'name-asc';
+    localStorage.setItem('nexusFileSort', fileSortMode);
+    if (fileEntriesCache.length) renderFileEntries(fileEntriesCache);
+    else renderFiles().catch(() => {});
+  });
+}
+
+if (elements.fileList) {
+  elements.fileList.addEventListener('change', (event) => {
+    if (event.target?.classList?.contains('file-pick')) updateFileStatusBar();
+  });
+  elements.fileList.addEventListener('keydown', (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (event.key === 'Delete') {
+      if (!selectedFilePaths().length) return;
+      event.preventDefault();
+      document.querySelector('#fileContextMenu [data-action="file-delete-selected"]')?.click();
+      return;
+    }
+    if (event.key === 'Backspace') {
+      // Backspace walks up a folder, matching explorer-style file managers.
+      if (!filePath) return;
+      event.preventDefault();
+      document.querySelector('[data-action="file-up"]')?.click();
+      return;
+    }
+    if (event.key === 'Escape') {
+      closeFileContextMenu();
+      document.querySelectorAll('.file-pick').forEach((input) => { input.checked = false; });
+      updateFileStatusBar();
+    }
+  });
+}
+
 if (elements.nexuImportInput) {
   elements.nexuImportInput.addEventListener('change', async () => {
     const file = elements.nexuImportInput.files?.[0];
@@ -5046,6 +5192,14 @@ if (elements.nexuImportInput) {
       showToast(`Template import failed: ${error.message}`);
     }
   });
+}
+
+// Hovering a 1000-row file list with ":hover" in querySelector forced a full
+// style recalculation every 500ms tick; event tracking costs nothing.
+const filesSection = document.querySelector('#view-files');
+if (filesSection) {
+  filesSection.addEventListener('pointerenter', () => { filePointerInside = true; });
+  filesSection.addEventListener('pointerleave', () => { filePointerInside = false; });
 }
 
 elements.fileList.addEventListener('dragover', (event) => {
@@ -6764,10 +6918,12 @@ document.addEventListener('click', async (event) => {
     }
     if (action === 'file-select-all') {
       document.querySelectorAll('.file-pick').forEach((input) => { input.checked = true; });
+      updateFileStatusBar();
       return;
     }
     if (action === 'file-clear-selection') {
       document.querySelectorAll('.file-pick').forEach((input) => { input.checked = false; });
+      updateFileStatusBar();
       return;
     }
     if (action === 'file-copy-selected' || action === 'file-cut-selected') {
@@ -6816,7 +6972,6 @@ document.addEventListener('click', async (event) => {
         actionTarget.disabled = false;
         actionTarget.textContent = originalLabel;
       }
-      return;
     }
     if (action === 'file-paste') {
       const server = activeServer();
@@ -6841,6 +6996,15 @@ document.addEventListener('click', async (event) => {
     }
     if (action === 'file-scroll-bottom') {
       elements.fileList.scrollTo({ top: elements.fileList.scrollHeight, behavior: 'auto' });
+      return;
+    }
+    if (action === 'file-open-crumb') {
+      filePath = actionTarget.dataset.filePath || '';
+      fileSearchQuery = '';
+      openFileSignature = '';
+      const crumbSearch = document.querySelector('#fileSearch');
+      if (crumbSearch) crumbSearch.value = '';
+      await renderFiles();
       return;
     }
     if (action === 'file-up') {

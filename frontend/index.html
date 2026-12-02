@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta http-equiv="Cache-Control" content="no-store">
     <title>NexusPanel</title>
-    <link rel="stylesheet" href="/css/main.css?v=1.0.0-ai-mobile3">
+    <link rel="stylesheet" href="/css/main.css?v=1.0.0-filemanager1">
     <link rel="stylesheet" href="/css/nexus-widgets.css?v=1.0.0-release">
   </head>
   <body>
@@ -207,6 +207,15 @@
             </div>
             <div class="file-toolbar">
               <button type="button" data-action="file-layout-cycle" id="fileLayoutButton">Layout: Default</button>
+              <select id="fileSort" class="file-sort" aria-label="Sort files" title="Sort files and folders">
+                <option value="name-asc">Name A → Z</option>
+                <option value="name-desc">Name Z → A</option>
+                <option value="date-desc">Newest first</option>
+                <option value="date-asc">Oldest first</option>
+                <option value="size-desc">Largest first</option>
+                <option value="size-asc">Smallest first</option>
+                <option value="type-asc">File type</option>
+              </select>
               <button class="secondary" type="button" data-action="file-refresh" title="Reload this folder">Refresh</button>
               <button class="secondary" type="button" data-action="file-up">Up</button>
               <button class="secondary" type="button" data-action="file-select-all">Select All</button>
@@ -216,8 +225,9 @@
               <button class="secondary" type="button" data-action="file-new">New File</button>
               <button class="secondary" type="button" data-action="folder-new">New Folder</button>
               <input id="fileUploadInput" type="file" multiple hidden>
-              <code id="filePathLabel">/</code>
+              <nav class="file-path" id="filePathLabel" aria-label="Current folder"><span aria-current="page">/</span></nav>
             </div>
+            <div class="file-status-bar" id="fileStatusBar" role="status" aria-live="polite" hidden></div>
             <div class="file-search-status" id="fileSearchStatus" role="status" aria-live="polite" hidden></div>
             <div class="upload-panel" id="uploadPanel" hidden>
               <span id="uploadLabel">Ready</span>
@@ -435,7 +445,7 @@
     </main>
 
     <script src="/js/password-toggle.js?v=1.0.0-release" defer></script>
-    <script src="/js/main.js?v=1.0.0-ai-mobile3" defer></script>
+    <script src="/js/main.js?v=1.0.0-filemanager1" defer></script>
     <script src="/js/nexus-widgets.js?v=1.0.0-release" defer></script>
   </body>
 </html>

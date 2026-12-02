@@ -74,6 +74,14 @@ function runArchiveTool(command, args, options = {}) {
   return result;
 }
 
+let bsdtarAvailable = null;
+/** bsdtar handles Windows drive-letter paths; GNU tar from msys/git does not. */
+function preferBsdTar(onlyOnWindows = false) {
+  if (onlyOnWindows && process.platform !== 'win32') return false;
+  if (bsdtarAvailable === null) bsdtarAvailable = Boolean(runArchiveTool('bsdtar', ['--version']));
+  return bsdtarAvailable;
+}
+
 function assertNoArchiveLinks(archivePath, command, args) {
   const result = runArchiveTool(command, args);
   if (!result || result.status !== 0) return;
@@ -106,10 +114,13 @@ function archiveEntries(archivePath) {
   if (!format) throw new Error('This archive format is not supported for extraction.');
 
   if (format === 'tar') {
-    const result = runArchiveTool('tar', ['-tf', archivePath]);
+    // GNU tar shipped with msys/git on Windows mis-parses native "C:\\..."
+    // paths (it reads the drive letter as a remote host), so prefer bsdtar.
+    const tarCommand = preferBsdTar(process.platform === 'win32') ? 'bsdtar' : 'tar';
+    const result = runArchiveTool(tarCommand, ['-tf', archivePath]);
     if (!result) throw new Error('tar is required to list this archive.');
     if (result.status === 0) {
-      assertNoArchiveLinks(archivePath, 'tar', ['-tvf', archivePath]);
+      assertNoArchiveLinks(archivePath, tarCommand, ['-tvf', archivePath]);
       return result.stdout.split(/\r?\n/).filter(Boolean);
     }
     throw new Error(result.stderr || result.stdout || 'Could not read the tar archive contents.');
@@ -186,7 +197,8 @@ function extractArchiveInto(archivePath, destination, options = {}) {
   }
 
   const tarArgs = ['-xf', archivePath, '-C', destination];
-  const tarCommand = format === 'tar' ? 'tar' : 'bsdtar';
+  // Must match the listing path above, or extraction silently fails on Windows.
+  const tarCommand = format === 'tar' ? (preferBsdTar(true) ? 'bsdtar' : 'tar') : 'bsdtar';
   if (mode === 'skip') tarArgs.unshift('-k');
   const result = runArchiveTool(tarCommand, tarArgs);
   if (!result) throw new Error(`${tarCommand} is required to extract this archive.`);

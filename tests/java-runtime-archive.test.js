@@ -4,7 +4,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
+
+// GNU tar on Windows mis-parses "C:\\..." paths after -C; bsdtar does not.
+const TAR_BIN = process.platform === 'win32'
+  && spawnSync('bsdtar', ['--version'], { encoding: 'utf8' }).status === 0
+  ? 'bsdtar'
+  : 'tar';
 const { extractJavaRuntimeArchive } = require('../backend/java_runtime_archive');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-java-archive-test-'));
@@ -21,7 +27,7 @@ try {
   fs.writeFileSync(path.join(javaDirectory, 'java'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   fs.writeFileSync(path.join(licenseDirectory, 'java.base', 'LICENSE'), 'runtime license\n');
   fs.symlinkSync('../java.base/LICENSE', path.join(licenseDirectory, 'java.se', 'LICENSE'));
-  execFileSync('tar', ['-czf', archive, '-C', source, '.']);
+  execFileSync(TAR_BIN, ['-czf', archive, '-C', source, '.']);
 
   extractJavaRuntimeArchive(archive, destination);
   const extractedJava = path.join(destination, 'temurin', 'bin', 'java');
@@ -46,7 +52,7 @@ try {
   fs.rmSync(path.join(source, 'temurin', 'legal', 'java.se', 'LICENSE'));
   fs.symlinkSync('../../../../outside', path.join(source, 'temurin', 'legal', 'java.se', 'LICENSE'));
   const maliciousArchive = path.join(root, 'malicious-runtime.tar.gz');
-  execFileSync('tar', ['-czf', maliciousArchive, '-C', source, '.']);
+  execFileSync(TAR_BIN, ['-czf', maliciousArchive, '-C', source, '.']);
   const blockedDestination = path.join(root, 'blocked-runtime');
   assert.throws(
     () => extractJavaRuntimeArchive(maliciousArchive, blockedDestination),

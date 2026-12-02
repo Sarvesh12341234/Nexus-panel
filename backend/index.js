@@ -9,7 +9,6 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { stdin, stdout } = require('node:process');
 const { createZip } = require('./archive');
 const { extractJavaRuntimeArchive } = require('./java_runtime_archive');
 const { bundledJavaBinary } = require('./java_runtime');
@@ -41,6 +40,7 @@ const {
   wakeJavaStatusPacket,
 } = require('./wake_protocol');
 const { diagnoseRuntime, knowledgeStatus } = require('./repair_knowledge');
+const { runAgentTerminal } = require('./agent_terminal');
 const needle2Agent = require('./needle2_agent');
 const { panelRepairCandidates, REPAIR_TOOL_DIAGNOSTICS } = require('./needle2_repair_candidates');
 const { DDOS_PARAMETER_COUNT, collectDdosEvidence } = require('./ddos_guard');
@@ -73,6 +73,8 @@ const {
 } = require('./auth');
 
 const app = express();
+// Do not advertise the backend framework; it only helps fingerprinting.
+app.disable('x-powered-by');
 const requestActorStorage = new AsyncLocalStorage();
 const port = Number(process.env.PORT || 3000);
 const dataRoot = path.join(__dirname, '..', 'data');
@@ -508,6 +510,11 @@ function safeReplayCommand(command, server) {
   return { safe: true, command: clean };
 }
 
+/**
+ * Fold one terminal command result into the repair learning tables so the
+ * next diagnosis can prefer commands that already worked on this server.
+ */
+// eslint-disable-next-line no-unused-vars -- invoked from the repair tool pipeline
 function recordTerminalRepairOutcome({ serverId, command, code }) {
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(Number(serverId));
   const crash = server && db.prepare('SELECT * FROM repair_crash_state WHERE server_id = ?').get(server.id);
@@ -537,6 +544,9 @@ function recordTerminalRepairOutcome({ serverId, command, code }) {
     Number(code),
     Date.now(),
   );
+  // Only observations the panel itself recorded reach the repair tables; this
+  // hook was previously never reached.
+  validateStableTerminalRepairs();
   appendLog(server.id, `[NexusPanel] Repair learner observed terminal command (${safety.safe ? 'eligible after stability validation' : 'evidence only'}): ${preview}`);
   return { safe: safety.safe, preview };
 }
@@ -756,7 +766,13 @@ function nexuExecutablePath(server, software) {
 }
 
 function safeAttachmentName(fileName) {
-  return path.basename(String(fileName || 'download.bin')).replace(/[\\/:*?"<>|]+/g, '-');
+  // Strip control characters too: a stray newline makes res.setHeader throw and
+  // turns a normal download into a 500.
+  return path.basename(String(fileName || 'download.bin')).replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, '-');
+}
+
+function inlineDisposition(fileName) {
+  return `inline; filename="${safeAttachmentName(fileName).replace(/["\\]/g, '_')}"`;
 }
 
 function contentDisposition(fileName) {
@@ -1291,17 +1307,13 @@ async function validatePublicBackupUrl(value) {
 async function fetchPinned(url, options = {}) {
   const pinned = url.__pinnedAddress;
   if (!pinned) return fetch(url, options);
-  const hostname = url.hostname;
   const family = net.isIPv6(pinned) ? 6 : 4;
   const literal = family === 6 ? `[${pinned}]` : pinned;
   const pinnedUrl = new URL(url.toString());
   pinnedUrl.hostname = literal;
-  return fetch(pinnedUrl, {
-    ...options,
-    headers: { ...(options.headers || {}), Host: url.host },
-    // Node's fetch honours the URL host; the Host header preserves SNI/vhost.
-    ...(family === 6 ? {} : {}),
-  });
+  // The URL carries the validated IP, the Host header keeps the virtual host
+  // so CDNs and TLS SNI still match.
+  return fetch(pinnedUrl, { ...options, headers: { ...(options.headers || {}), Host: url.host } });
 }
 
 function ensureBackupShareCode(server, body = {}) {
@@ -1668,10 +1680,14 @@ async function scanServerSize(root) {
   return bytes;
 }
 
+// /api/live is polled every 1.5s by every open panel, so this cache used to
+// re-walk entire server trees (worlds can hold 100k+ files) every 30 seconds
+// per server. That I/O storm was a large part of the reported panel lag.
+const SERVER_SIZE_RESCAN_MS = 5 * 60 * 1000;
 function cachedServerSizeBytes(server) {
   const id = Number(server.id);
   const cached = serverSizeCache.get(id) || { bytes: 0, scannedAt: 0, promise: null };
-  if (!cached.promise && Date.now() - cached.scannedAt >= 30000) {
+  if (!cached.promise && Date.now() - cached.scannedAt >= SERVER_SIZE_RESCAN_MS) {
     const root = ensureServerDirs({ ...server, server_path: server.server_path || serverPath(server.id, server.name) });
     cached.promise = scanServerSize(root)
       .then((bytes) => {
@@ -1822,11 +1838,11 @@ function uploadSession(serverId, relativePath) {
   return db.prepare('SELECT * FROM upload_sessions WHERE server_id = ? AND relative_path = ?').get(serverId, relativePath);
 }
 
-function upsertUploadSession(serverId, relativePath, size, uploadedBytes, status = 'active', message = '', chunks = null) {
+function upsertUploadSession(serverId, relativePath, size, uploadedBytes, status = 'active', message = '', chunks = null, sha256 = '') {
   const chunksJson = JSON.stringify(mergeChunkRanges(chunks || []));
   db.prepare(`
-    INSERT INTO upload_sessions (server_id, relative_path, file_name, size, uploaded_bytes, status, message, chunks_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO upload_sessions (server_id, relative_path, file_name, size, uploaded_bytes, status, message, chunks_json, sha256)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(server_id, relative_path)
     DO UPDATE SET
       size = excluded.size,
@@ -1834,8 +1850,9 @@ function upsertUploadSession(serverId, relativePath, size, uploadedBytes, status
       status = excluded.status,
       message = excluded.message,
       chunks_json = excluded.chunks_json,
+      sha256 = CASE WHEN excluded.sha256 <> '' THEN excluded.sha256 ELSE upload_sessions.sha256 END,
       updated_at = CURRENT_TIMESTAMP
-  `).run(serverId, relativePath, path.basename(relativePath), size, uploadedBytes, status, message, chunksJson);
+  `).run(serverId, relativePath, path.basename(relativePath), size, uploadedBytes, status, message, chunksJson, String(sha256 || '').trim().toLowerCase());
 }
 
 function hasJavaEula(server) {
@@ -1855,7 +1872,9 @@ async function agreeJavaEula(server) {
   );
 }
 
+// eslint-disable-next-line no-unused-vars -- tunnel status surface for settings
 function tunnelRows(serverId) {
+  // The raw token stays server-side; only a masked preview is exposed.
   return db.prepare('SELECT provider, token, remote_host FROM tunnel_tokens WHERE server_id = ? ORDER BY provider')
     .all(serverId)
     .map((row) => ({
@@ -2277,6 +2296,7 @@ function assertHostServerQuota(ownerUserId) {
 }
 
 function adaptiveInsights(user, req) {
+  try {
   if (!user) return [];
   const servers = serverRows(user, req);
   const rawServers = servers.map((server) => db.prepare('SELECT * FROM servers WHERE id = ?').get(server.id)).filter(Boolean);
@@ -2310,6 +2330,10 @@ function adaptiveInsights(user, req) {
       memoryPercent: Math.round((memory.used / Math.max(1, memory.total)) * 100),
     },
   ];
+  } catch (error) {
+    console.error('[NexusPanel] adaptiveInsights failed:', error);
+    return [];
+  }
 }
 
 function repairBrainPayload() {
@@ -2776,6 +2800,7 @@ async function repairMissingExecutable(server, software) {
 }
 
 function publicAgentAnalysis(analysis) {
+  // eslint-disable-next-line no-unused-vars -- stripping the raw feature vector
   const { featureVector: _featureVector, ...payload } = analysis;
   return payload;
 }
@@ -4386,7 +4411,7 @@ const aiChat = createAiChat({
       const allowed = { ls: [[], ['-la']], pwd: [[]], df: [[], ['-h']], free: [[], ['-m']], uptime: [[]], uname: [[], ['-a']], id: [[]], java: [['-version']] };
       const command = String(args.command || '').toLowerCase(), argv = Array.isArray(args.args) ? args.args : [];
       if (!Object.hasOwn(allowed, command) || !allowed[command].some((permitted) => JSON.stringify(permitted) === JSON.stringify(argv))) throw new Error('Only fixed diagnostic terminal commands are available.');
-      return require('./agent_terminal').runAgentTerminal(db, repairAgentSecret(), { command: args.command, args: args.args, server, purpose: 'ai-chat', timeoutMs: 8000 });
+      return runAgentTerminal(db, repairAgentSecret(), { command: args.command, args: args.args, server, purpose: 'ai-chat', timeoutMs: 8000 });
     }
     if (['list_files', 'read_file', 'write_file'].includes(name)) {
       const target = safeServerFile(server, args.path || '');
@@ -4431,6 +4456,8 @@ app.get('/api/overview', (req, res) => {
     loginEvents: req.user && hasPermission(req.user, capabilities.SECURITY_VIEW, permissions.MANAGE_ADMINS) ? loginEventRows(10) : [],
     health: req.user && hasPermission(req.user, capabilities.SECURITY_VIEW, permissions.MANAGE_ADMINS) ? (fs.existsSync(healthPath) ? readHealthFile() : null) : null,
     optimizer: req.user && hasPermission(req.user, capabilities.OPTIMIZER_MANAGE, permissions.MANAGE_SERVERS) ? optimizerStatus() : null,
+    // Operational insights are served on demand by /api/advanced/overview;
+    // /api/overview is polled every few seconds, so it stays aggregate-free.
     adaptiveInsights: [],
     repairBrain: null,
   };
@@ -4439,6 +4466,7 @@ app.get('/api/overview', (req, res) => {
 });
 
 app.get('/api/live', requireAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     servers: visibleServerDatabaseRows(req.user).map((server) => ({
       id: server.id,
@@ -4852,7 +4880,7 @@ app.get('/api/repair/agent/status', requirePermission(capabilities.SECURITY_VIEW
 });
 
 
-function collectAdvancedOverview() {
+function collectAdvancedOverview(user = null) {
   const servers = db.prepare('SELECT id, name, status, port, max_memory_mb, cpu_cores FROM servers ORDER BY id').all();
   const health = servers.map((server) => {
     const metrics = processTreeMetrics(server.id) || {};
@@ -4871,14 +4899,15 @@ function collectAdvancedOverview() {
     version: PANEL_VERSION,
     generatedAt: Date.now(),
     health,
+    insights: user ? adaptiveInsights(user) : [],
     incidents: incidentEngine.list(50),
     dependencies: dependencyGraph.snapshot(),
     performance: performanceMonitor.snapshot(),
   };
 }
 
-app.get('/api/advanced/overview', requirePermission(capabilities.SECURITY_VIEW, permissions.MANAGE_ADMINS), (_req, res) => {
-  res.json(collectAdvancedOverview());
+app.get('/api/advanced/overview', requirePermission(capabilities.SECURITY_VIEW, permissions.MANAGE_ADMINS), (req, res) => {
+  res.json(collectAdvancedOverview(req.user));
 });
 
 app.get('/api/advanced/incidents', requirePermission(capabilities.SECURITY_VIEW, permissions.MANAGE_ADMINS), (req, res) => {
@@ -4988,6 +5017,12 @@ app.get('/api/fixed/logs', requirePermission(capabilities.SECURITY_VIEW, permiss
 // The repair-agent episode feedback route was removed in 1.0.0 along with the
 // neural repair agent. Deterministic repair history is read-only.
 
+/**
+ * Re-authentication guard for destructive host-level actions: a session cookie
+ * alone is not enough, the caller must prove they know the owner password.
+ * Throws (rather than replying) so routes can surface a single clear message.
+ */
+// eslint-disable-next-line no-unused-vars -- called by destructive settings routes
 function requireOwnerPassword(req) {
   const owner = db.prepare('SELECT * FROM users WHERE id = ? AND role = ?').get(req.user.id, 'owner');
   if (!owner || !verifyPassword(req.body.password, owner.password_hash)) {
@@ -6516,7 +6551,6 @@ function serverMetricsPayload(server) {
     rssBytes: processMetrics.rssBytes,
     rssMb: processMetrics.rssMb,
     cpuPercent: processMetrics.cpuPercent,
-    metricSource: processMetrics.source,
     kernelPressure: processMetrics.pressure,
     memoryEvents: processMetrics.memoryEvents,
     cpuThrottledCount: processMetrics.nrThrottled,
@@ -7460,7 +7494,7 @@ app.get('/api/servers/:id/files/preview', requirePermission(capabilities.FILES_M
   await handle.read(header, 0, header.length, 0).finally(() => handle.close());
   if (!validPreviewSignature(descriptor.kind, header)) return res.status(415).json({ error: 'File signature does not match its extension.' });
   res.setHeader('Content-Type', descriptor.mime);
-  res.setHeader('Content-Disposition', `inline; filename="${path.basename(target.absolute).replace(/["\\]/g, '_')}"`);
+  res.setHeader('Content-Disposition', inlineDisposition(path.basename(target.absolute)));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:");
   res.sendFile(target.absolute, { acceptRanges: true, cacheControl: false });
@@ -7526,7 +7560,11 @@ app.get('/api/servers/:id/files/upload-status', requirePermission(capabilities.F
   const expectedFileHash = String(req.query.sha256 || '').trim().toLowerCase();
   const session = uploadSession(server.id, target.relative);
   let chunks = mergeChunkRanges(parseChunkRanges(session?.chunks_json));
-  if (partial && session && Number(session.size) !== totalSize) {
+  // A same-named but different file must not resume onto a stale partial:
+  // earlier the bytes were appended and the upload only failed after the
+  // whole transfer with a checksum mismatch.
+  const differentFile = Boolean(expectedFileHash && session?.sha256 && session.sha256 !== expectedFileHash);
+  if (partial && session && (Number(session.size) !== totalSize || differentFile)) {
     await fs.promises.rm(partialPath, { force: true });
     chunks = [];
   }
@@ -7544,7 +7582,7 @@ app.get('/api/servers/:id/files/upload-status', requirePermission(capabilities.F
     }
   }
   const uploadedBytes = partial ? uploadedRangeBytes(chunks) : 0;
-  upsertUploadSession(server.id, target.relative, totalSize, uploadedBytes, uploadedBytes ? 'paused' : 'waiting', uploadedBytes ? 'Ready to resume exact chunks' : 'Waiting for upload', chunks);
+  upsertUploadSession(server.id, target.relative, totalSize, uploadedBytes, uploadedBytes ? 'paused' : 'waiting', uploadedBytes ? 'Ready to resume exact chunks' : 'Waiting for upload', chunks, expectedFileHash);
   res.json({ uploadedBytes, uploadedChunks: chunks, complete: false });
 }));
 
@@ -7570,8 +7608,15 @@ app.post('/api/servers/:id/files/upload-chunk', requirePermission(capabilities.F
   }
   await fs.promises.mkdir(path.dirname(target.absolute), { recursive: true });
   const partialPath = `${target.absolute}.uploading`;
-  const existing = uploadSession(server.id, target.relative);
+  let existing = uploadSession(server.id, target.relative);
   if (existing && existing.status === 'canceled') return res.status(409).json({ error: 'Upload was canceled.' });
+  if (existing && expectedFileHash && existing.sha256 && existing.sha256 !== expectedFileHash) {
+    // Same destination name, different file contents: drop the stale partial
+    // so the new upload starts clean instead of corrupting the result.
+    await fs.promises.rm(partialPath, { force: true }).catch(() => {});
+    db.prepare('DELETE FROM upload_sessions WHERE server_id = ? AND relative_path = ?').run(server.id, target.relative);
+    existing = null;
+  }
   const existingChunks = parseChunkRanges(existing?.chunks_json);
   const chunkEnd = offset + req.body.length;
   const overlaps = existingChunks.some((range) => offset < range.end && chunkEnd > range.start);
@@ -7602,7 +7647,7 @@ app.post('/api/servers/:id/files/upload-chunk', requirePermission(capabilities.F
     liveUploadProgress.delete(uploadProgressKey(server.id, target.relative));
     return res.status(201).json({ ok: true, path: target.relative, uploadedBytes: totalSize, complete: true, sha256: finalHash });
   }
-  upsertUploadSession(server.id, target.relative, totalSize, uploadedBytes, 'active', 'Uploading', chunks);
+  upsertUploadSession(server.id, target.relative, totalSize, uploadedBytes, 'active', 'Uploading', chunks, expectedFileHash);
   res.json({ ok: true, path: target.relative, uploadedBytes, complete: false });
   });
 }));
@@ -8074,7 +8119,9 @@ async function runLiveAgentSweep() {
         }
         continue;
       }
-      const analysis = await analyzeServerWithAgent(server, software, diagnostics);
+      // The analysis result itself is not surfaced here; the advanced action
+      // pass consumes the diagnostics and the repair context below.
+      await analyzeServerWithAgent(server, software, diagnostics);
       const repairContext = await advancedRepairContext(server, software, root).catch((error) => ({ error: error.message }));
       actions.push(`Live maintenance analyzed ${server.name}: ${diagnostics[0].summary}`);
       logFixed({

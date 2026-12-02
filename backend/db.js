@@ -589,6 +589,10 @@ const userColumns = {
 
 const uploadColumns = {
   chunks_json: "TEXT NOT NULL DEFAULT '[]'",
+  // Expected SHA-256 of the finished file. Stored so resuming with a
+  // different file that happens to share a name is detected instead of
+  // appending new bytes onto the stale partial and failing at the end.
+  sha256: "TEXT NOT NULL DEFAULT ''",
 };
 
 const sessionColumns = {

@@ -348,6 +348,7 @@ function kernelStatus({ refresh = false } = {}) {
   return value;
 }
 
+// eslint-disable-next-line no-unused-vars -- signature kept for call sites that pass options
 function wrapCommand(command, args, profile, options = {}) {
   if (process.platform !== 'linux') requireLaunchIsolation(process.platform, null, null);
 

@@ -1,5 +1,5 @@
 'use strict';
-function registerAutonomyApi(app,{activity,policy,graph}){
+function registerAutonomyApi(app,{activity,policy}){
   app.get('/api/advanced/autonomy/activity',(req,res)=>{
     res.setHeader('Cache-Control','no-store');
     res.json({readonly:true,events:activity.list(150)});

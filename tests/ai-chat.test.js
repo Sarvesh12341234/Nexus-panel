@@ -15,10 +15,10 @@ const { runFullTerminal } = require('../backend/ai_full_terminal');
   db.exec('CREATE TABLE panel_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   let now = Date.now(); const originalNow = Date.now; Date.now = () => now;
   let providerCalls = [], operations = [], round = 0, requestedTool = 'server_info', blankFinal = false;
-  let modelListProvider = '', modelListKey = '';
+  let modelListKey = '';
   const fetchImpl = async (url, options) => {
     if (url.endsWith('/models')) {
-      modelListProvider = url; modelListKey = options.headers.Authorization || options.headers['x-api-key'];
+      modelListKey = options.headers.Authorization || options.headers['x-api-key'];
       return { ok: true, text: async () => JSON.stringify({ data: [{ id: 'model-b', name: 'Model B' }, { id: 'model-a' }] }) };
     }
     const body = JSON.parse(options.body); providerCalls.push({ url, body, headers: options.headers });

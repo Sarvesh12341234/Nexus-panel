@@ -647,7 +647,6 @@ function startAllocationGuard(serverId, child, profile) {
 
   // Start with startup mode (more lenient)
   let isStartupPhase = true;
-  let startupPhaseEndedAt = null;
   const STARTUP_PHASE_DURATION = 300000; // 5 minutes (was 2 minutes)
 
   // Dynamic hard limit based on phase
@@ -685,7 +684,6 @@ function startAllocationGuard(serverId, child, profile) {
       const elapsed = Date.now() - child.startedAt;
       if (isReady || elapsed > STARTUP_PHASE_DURATION) {
         isStartupPhase = false;
-        startupPhaseEndedAt = Date.now();
         appendLog(serverId, '[NexusPanel] Memory guard switched to steady-state mode (startup phase complete).');
         return; // Re-evaluate next interval
       }

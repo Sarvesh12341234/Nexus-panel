@@ -76,7 +76,6 @@ const SOFTWARE = [
 ];
 
 const CACHE_MS = 10 * 60 * 1000;
-const CACHE_SECONDS = Math.round(CACHE_MS / 1000);
 const cache = new Map();
 const FALLBACK_MINECRAFT_VERSIONS = [
   '1.21.8', '1.21.7', '1.21.6', '1.21.5', '1.21.4', '1.21.3', '1.21.2', '1.21.1',

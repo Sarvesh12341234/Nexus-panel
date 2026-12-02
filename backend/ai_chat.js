@@ -484,7 +484,10 @@ function createAiChat({ db, dataDir, hashPassword, verifyPassword, executeTool, 
         if (!assistant) throw new Error(`AI provider returned no response (finish reason: ${data.choices?.[0]?.finish_reason || data.stop_reason || 'unknown'}).`);
         const calls = anthropic ? (assistant.content || []).filter((x) => x.type === 'tool_use').map((x) => ({ id: x.id, name: x.name, args: x.input })) : (assistant.tool_calls || []).map((x) => ({ id: x.id, name: x.function?.name, args: x.function?.arguments }));
         if (calls.length > 8) throw new Error('AI requested too many operations.');
-        const thinking = anthropic ? (assistant.content || []).filter((x) => x.type === 'thinking').map((x) => x.thinking || x.text || '').join('\n') : (assistant.content?.filter?.((x) => x.type === 'thinking').map((x) => x.thinking || x.text || '').join('\n') || '');
+        // Keep the model's reasoning for the transcript: this used to be a local
+// const that shadowed the outer accumulator, so thinking was always empty.
+const turnThinking = anthropic ? (assistant.content || []).filter((x) => x.type === 'thinking').map((x) => x.thinking || x.text || '').join('\n') : (assistant.content?.filter?.((x) => x.type === 'thinking').map((x) => x.thinking || x.text || '').join('\n') || '');
+if (turnThinking) thinking = thinking ? `${thinking}\n${turnThinking}` : turnThinking;
         history.messages.push(assistant);
         if (!calls.length) {
           finalText = anthropic ? (assistant.content || []).filter((x) => x.type === 'text').map((x) => x.text).join('\n').trim() : String(assistant.content ?? '').trim();
