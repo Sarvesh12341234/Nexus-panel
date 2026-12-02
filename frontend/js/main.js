@@ -1649,6 +1649,9 @@ function showFileContextMenu(file, x, y) {
   if (checkbox && !checkbox.checked) {
     document.querySelectorAll('.file-pick').forEach((input) => { input.checked = false; });
     checkbox.checked = true;
+    // Programmatic checks do not fire a change event, so the selection
+    // counter in the file status bar would otherwise keep the old count.
+    updateFileStatusBar();
   }
   fileContextPath = row?.querySelector('.file-pick')?.value || file.dataset.filePath || '';
   fileContextType = row?.querySelector('.file-pick')?.dataset.fileType || '';
@@ -2345,7 +2348,7 @@ function renderSoftware() {
       </article>
     `;
   }).join('');
-  hydrateSoftwareVersionSelects();
+  hydrateSoftwareVersionSelects().catch(() => {});
 }
 
 async function renderActiveView({ shellScroll = null } = {}) {
@@ -2396,6 +2399,18 @@ function animateCommandButton(button) {
   button.addEventListener('animationend', () => button.classList.remove('is-commanding'), { once: true });
 }
 
+/**
+ * The version picker starts on a "Loading versions..." placeholder. Whenever a
+ * load cannot happen (no server, unsupported software, failed request) the
+ * select must leave that placeholder behind or the panel looks stuck forever.
+ */
+function resetGameVersionSelect(select, label) {
+  if (!select) return;
+  select.innerHTML = `<option value="">${escapeHtml(label)}</option>`;
+  select.disabled = true;
+  delete select.dataset.serverId;
+}
+
 function renderPlugins() {
   const canManagePlugins = can(CAPABILITIES.PLUGINS_MANAGE, state.permissions.MANAGE_FILES);
   if (elements.pluginForm) elements.pluginForm.hidden = true;
@@ -2412,6 +2427,7 @@ function renderPlugins() {
 
   if (!server) {
     if (elements.pluginList) elements.pluginList.innerHTML = '<p class="empty-state">Create a server to install plugins.</p>';
+    resetGameVersionSelect(elements.modrinthForm?.querySelector('[name="gameVersion"]'), 'No server selected');
     return;
   }
   if (!elements.modrinthForm || !elements.modrinthGrid) return;
@@ -2429,8 +2445,17 @@ function renderPlugins() {
       if (activeServer()?.id !== server.id || !gameVersionSelect.isConnected) return;
       const options = [...new Set([selectedVersion, ...versions].filter(Boolean))];
       gameVersionSelect.innerHTML = options.map((version) => `<option value="${escapeHtml(version)}">${escapeHtml(version)}</option>`).join('');
+      gameVersionSelect.disabled = false;
       gameVersionSelect.value = options.includes(selectedVersion) ? selectedVersion : (versions[0] || 'latest');
-    }).catch((error) => showToast(`Could not load Minecraft versions: ${error.message}`));
+    }).catch((error) => {
+      if (activeServer()?.id !== server.id || !gameVersionSelect.isConnected) return;
+      resetGameVersionSelect(gameVersionSelect, selectedVersion || 'Any version');
+      showToast(`Could not load Minecraft versions: ${error.message}`);
+    });
+  } else if (gameVersionSelect) {
+    // Loaders like Spigot, Vanilla or Bedrock have no Modrinth game-version
+    // filter; leaving the placeholder made the form look permanently busy.
+    resetGameVersionSelect(gameVersionSelect, server.softwareVersion ? `Any ${server.softwareVersion} build` : 'Any version');
   }
 
   if (server.softwareKey === 'bedrock-vanilla') {
@@ -2749,8 +2774,12 @@ function appendConsoleImmediate(line, serverId = state.activeServerId) {
 async function renderPresence(server) {
   if (!elements.presencePanel || !server) return;
   const now = Date.now();
-  if (now - Number(state.presenceAt || 0) < 3000) return;
-  state.presenceAt = now;
+  // Throttle per server: a global timestamp kept showing the previous
+  // server's collaborators for up to three seconds after switching servers.
+  const presenceKey = Number(server.id);
+  if (now - Number(state.presenceAtByServer?.get(presenceKey) || 0) < 3000) return;
+  if (!state.presenceAtByServer) state.presenceAtByServer = new Map();
+  state.presenceAtByServer.set(presenceKey, now);
   api('/api/presence', {
     method: 'POST',
     body: JSON.stringify({ serverId: server.id, view: state.activeView, label: server.name }),
@@ -2954,18 +2983,29 @@ async function renderFiles() {
   const endpoint = query
     ? `/api/servers/${server.id}/files/search?q=${encodeURIComponent(query)}&mode=${encodeURIComponent(fileSearchMode)}&path=${encodeURIComponent(searchScopePath)}`
     : `/api/servers/${server.id}/files?path=${encodeURIComponent(filePath)}`;
+  const skeletonDelay = setTimeout(() => { if (renderToken === fileRenderToken) showFileSkeleton(); }, 180);
   const data = await api(endpoint, { signal: fileSearchController?.signal, timeoutMs: query ? 120000 : 0 }).catch((error) => {
     if (error.name !== 'AbortError') showToast(error.message);
     return null;
-  });
+  }).finally(() => clearTimeout(skeletonDelay));
   if (renderToken !== fileRenderToken || requestId !== fileSearchRequestId || activeServer()?.id !== server.id) return;
-  if (!data) return;
+  if (!data) {
+    clearFileSkeleton();
+    return;
+  }
   const serverRunning = server.status === 'online';
   const liveNotice = document.querySelector('#fileLiveNotice');
   if (liveNotice) liveNotice.hidden = !serverRunning;
   if (elements.filePathLabel) {
-    if (query) elements.filePathLabel.textContent = `Search: ${query}`;
-    else renderFilePathBreadcrumbs(data.path || '');
+    // Keep the breadcrumb trail alive during a search: replacing it with the
+    // raw query text removed every way back into the folder tree.
+    renderFilePathBreadcrumbs(data.path || searchScopePath || '');
+    if (query) {
+      const chip = document.createElement('span');
+      chip.className = 'file-path-query';
+      chip.textContent = `Search: ${query}`;
+      elements.filePathLabel.append(chip);
+    }
   }
   if (data.results) {
     if (elements.fileEditor) elements.fileEditor.hidden = true;
@@ -3086,15 +3126,41 @@ function fileEntryMarkup(entry, selectedPaths) {
   </div>`;
 }
 
+function clearFileSkeleton() {
+  if (!elements.fileList) return;
+  elements.fileList.querySelectorAll(':scope > .skeleton-row').forEach((row) => row.remove());
+}
+
+/**
+ * Placeholder rows shown only for the first paint of a folder, so the panel
+ * never flashes an empty box while the listing is in flight.
+ */
+function showFileSkeleton(count = 6) {
+  const list = elements.fileList;
+  if (!list || list.querySelector('[data-file-row]')) return;
+  clearFileSkeleton();
+  const holder = document.createElement('div');
+  holder.innerHTML = Array.from({ length: count }, () => `
+    <div class="file-row skeleton-row" aria-hidden="true">
+      <span class="skeleton-dot"></span>
+      <span class="skeleton-line w-60"></span>
+      <span class="skeleton-line w-35"></span>
+      <span class="skeleton-line w-20"></span>
+    </div>`).join('');
+  list.append(...holder.children);
+}
+
 /**
  * Render the file list without destroying the DOM on every refresh.
- * Rows are reused in place via signature diffing, so scroll position is
- * preserved automatically. Only rows that actually changed are re-rendered;
- * rows that disappeared are removed; new rows are appended.
+ * Rows are reused in place via signature diffing, so scroll position stays
+ * put. Only rows that actually changed are re-rendered; rows that disappeared
+ * are removed; new rows are inserted, then the list is ordered with the
+ * minimum number of DOM moves.
  */
 function renderFileEntries(entries = [], emptyText = 'Folder is empty. Create a file or paste config here.') {
   const list = elements.fileList;
   if (!list) return;
+  clearFileSkeleton();
   fileEntriesCache = Array.isArray(entries) ? entries : [];
   entries = sortFileEntries(fileEntriesCache);
   updateFileStatusBar(entries);
@@ -3139,36 +3205,39 @@ function renderFileEntries(entries = [], emptyText = 'Folder is empty. Create a 
     return;
   }
 
-  // Build/update rows in place. Never clear the whole list, which would
-  // reset scrollTop. Only remove rows that are no longer in the data.
-  const fragment = document.createDocumentFragment();
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
+  // Update rows in place. Rows whose metadata did not change are never
+  // detached: a blanket innerHTML = '' used to reset focus, hover state and
+  // scroll anchoring at the top of large folders. Changed rows are replaced
+  // individually and missing rows are inserted, then the list is ordered with
+  // the minimum number of moves.
+  list.querySelector(':scope > .empty-state')?.remove();
+  const ordered = [];
+  for (const entry of entries) {
     const path = String(entry?.path || '');
     if (!path) continue;
     seen.add(path);
     const signature = fileEntrySignature(entry);
-    const current = existingRows.get(path);
-    let row;
-    if (current && current.dataset.entrySignature === signature) {
-      const checkbox = current.querySelector('.file-pick');
-      if (checkbox) checkbox.checked = selectedPaths.has(path);
-      row = current;
-    } else if (current) {
-      const replacement = document.createElement('div');
-      replacement.innerHTML = fileEntryMarkup(entry, selectedPaths);
-      row = replacement.firstElementChild;
-      if (row) row.dataset.entrySignature = signature;
-    } else {
+    let row = existingRows.get(path);
+    if (row && row.dataset.entrySignature !== signature) {
+      const holder = document.createElement('div');
+      holder.innerHTML = fileEntryMarkup(entry, selectedPaths);
+      const replacement = holder.firstElementChild;
+      if (replacement) {
+        replacement.dataset.entrySignature = signature;
+        row.replaceWith(replacement);
+        row = replacement;
+      }
+    } else if (!row) {
       const holder = document.createElement('div');
       holder.innerHTML = fileEntryMarkup(entry, selectedPaths);
       row = holder.firstElementChild;
       if (row) row.dataset.entrySignature = signature;
     }
-    if (row) {
-      row.style.display = '';
-      fragment.appendChild(row);
-    }
+    if (!row) continue;
+    row.style.display = '';
+    const checkbox = row.querySelector('.file-pick');
+    if (checkbox) checkbox.checked = selectedPaths.has(path);
+    ordered.push(row);
   }
 
   // Remove rows no longer in data
@@ -3176,11 +3245,12 @@ function renderFileEntries(entries = [], emptyText = 'Folder is empty. Create a 
     if (!seen.has(row.dataset.fileRow)) row.remove();
   }
 
-  // Replace list contents in one operation. Rows that already existed and
-  // didn't change are moved (not re-created), so the browser preserves
-  // their state and the scroll position stays put.
-  list.innerHTML = '';
-  list.appendChild(fragment);
+  let previous = null;
+  for (const row of ordered) {
+    const expected = previous ? previous.nextElementSibling : list.firstElementChild;
+    if (expected !== row) list.insertBefore(row, expected);
+    previous = row;
+  }
 
   if (!entries.length) {
     let empty = list.querySelector(':scope > .empty-state');
@@ -4619,7 +4689,10 @@ async function hydrateSoftwareVersionSelects() {
     const selected = state.pendingSoftwareSelection?.softwareKey === key
       ? state.pendingSoftwareSelection.softwareVersion
       : (select.dataset.currentVersion || select.value);
-    const versions = await getSoftwareVersions(key);
+    // A failed catalog fetch must not leave the select on its "Loading
+    // versions..." placeholder (and must not surface as an unhandled rejection).
+    const versions = await getSoftwareVersions(key).catch(() => []);
+    if (!select.isConnected) return;
     const availableVersions = selected && !versions.includes(selected)
       ? [selected, ...versions]
       : versions;

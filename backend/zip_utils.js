@@ -174,9 +174,14 @@ function extractArchiveInto(archivePath, destination, options = {}) {
   fs.mkdirSync(destination, { recursive: true });
   const format = archiveFormat(archivePath);
   if (format === 'zip') {
-    archiveEntries(archivePath);
-    // Zip Slip defense: every entry must stay inside the destination.
-    assertSafeArchive(archivePath, destination);
+    const entries = archiveEntries(archivePath);
+    // An empty listing means the archive tooling failed, so the Zip Slip guard
+    // below cannot run. Extracting an empty archive is a no-op, so bail out
+    // instead of unzipping without validation.
+    if (!entries.length) return;
+    // Zip Slip defense: every entry must stay inside the destination. Reuse the
+    // listing we already have instead of spawning a second unzip/PowerShell pass.
+    for (const entry of entries) assertSafeArchiveEntry(entry, destination);
     const mode = ['replace', 'skip', 'fail'].includes(options.mode) ? options.mode : 'replace';
     const unzipArgs = mode === 'skip' ? ['-n', '-q', archivePath, '-d', destination] : mode === 'fail' ? ['-q', archivePath, '-d', destination] : ['-o', '-q', archivePath, '-d', destination];
     const result = process.platform === 'win32'

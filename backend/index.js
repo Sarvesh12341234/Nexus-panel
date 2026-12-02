@@ -942,6 +942,7 @@ async function installNexuTemplate(server) {
     SET executable_path = ?, install_status = 'installed', install_progress = 100, install_message = ?
     WHERE id = ?
   `).run(executablePath, `Installed ${nexu.name}`, server.id);
+  invalidateJavaEula(server.id);
   appendLog(server.id, `[NexusPanel] Nexu template installed: ${nexu.name}.`);
 }
 
@@ -1660,6 +1661,27 @@ function safeServerFile(server, relative = '') {
   };
 }
 
+function isPathWithin(parent, child) {
+  const relative = path.relative(parent, child);
+  return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+async function assertFileDestinationFree(sourceAbsolute, destinationAbsolute, label) {
+  if (sourceAbsolute === destinationAbsolute) return false;
+  if (isPathWithin(sourceAbsolute, destinationAbsolute)) {
+    const error = new Error('A folder cannot be ' + label + ' into itself.');
+    error.statusCode = 400;
+    throw error;
+  }
+  const existing = await fs.promises.lstat(destinationAbsolute).catch(() => null);
+  if (existing) {
+    const error = new Error('"' + path.basename(destinationAbsolute) + '" already exists in the destination folder.');
+    error.statusCode = 409;
+    throw error;
+  }
+  return true;
+}
+
 async function scanServerSize(root) {
   const queue = [root];
   let bytes = 0;
@@ -1855,12 +1877,37 @@ function upsertUploadSession(serverId, relativePath, size, uploadedBytes, status
   `).run(serverId, relativePath, path.basename(relativePath), size, uploadedBytes, status, message, chunksJson, String(sha256 || '').trim().toLowerCase());
 }
 
+// Every server payload needs the EULA flag, and /api/overview is polled
+// constantly. Reading (and creating) the folder synchronously on each poll
+// blocked the event loop with disk I/O, so the answer is cached briefly and
+// invalidated whenever the panel itself writes the file.
+const eulaStateCache = new Map();
+const EULA_CACHE_MS = 30 * 1000;
+
+function invalidateJavaEula(serverId) {
+  eulaStateCache.delete(Number(serverId));
+}
+
 function hasJavaEula(server) {
   const software = findSoftware(server.software_key) || defaultSoftware(server.type);
   if (!software || software.edition !== 'java') return true;
-  const root = ensureServerDirs({ ...server, server_path: server.server_path || serverPath(server.id, server.name) });
-  return fs.existsSync(path.join(root, 'eula.txt'))
-    && fs.readFileSync(path.join(root, 'eula.txt'), 'utf8').toLowerCase().includes('eula=true');
+  const id = Number(server.id);
+  const cached = eulaStateCache.get(id);
+  if (cached && Date.now() - cached.checkedAt < EULA_CACHE_MS) return cached.agreed;
+  let agreed = false;
+  try {
+    const root = ensureServerDirs({ ...server, server_path: server.server_path || serverPath(server.id, server.name) });
+    const filePath = path.join(root, 'eula.txt');
+    if (fs.existsSync(filePath)) {
+      // Match the assignment itself so a comment mentioning eula=true cannot
+      // make the panel claim the EULA was accepted.
+      agreed = /^\s*eula\s*=\s*true\s*$/im.test(fs.readFileSync(filePath, 'utf8'));
+    }
+  } catch {
+    agreed = false;
+  }
+  eulaStateCache.set(id, { agreed, checkedAt: Date.now() });
+  return agreed;
 }
 
 async function agreeJavaEula(server) {
@@ -1870,6 +1917,7 @@ async function agreeJavaEula(server) {
     '# Agreed from NexusPanel. Make sure you accept Mojang/Minecraft EULA before running.\neula=true\n',
     'utf8',
   );
+  invalidateJavaEula(server.id);
 }
 
 // eslint-disable-next-line no-unused-vars -- tunnel status surface for settings
@@ -2298,8 +2346,10 @@ function assertHostServerQuota(ownerUserId) {
 function adaptiveInsights(user, req) {
   try {
   if (!user) return [];
-  const servers = serverRows(user, req);
-  const rawServers = servers.map((server) => db.prepare('SELECT * FROM servers WHERE id = ?').get(server.id)).filter(Boolean);
+  // Reuse the rows we already read: re-querying each server by id was an
+  // N+1 pattern on a payload that every open panel polls.
+  const rawServers = visibleServerDatabaseRows(user);
+  const servers = rawServers.map((server) => serverPayload(server, req));
   const now = Date.now();
   const activeUploads = rawServers.flatMap((server) => uploadRows(server.id)).filter((upload) => ['active', 'paused', 'waiting'].includes(upload.status));
   const overdueRatios = rawServers.filter((server) => server.scheduled_backups).map((server) => {
@@ -2795,12 +2845,13 @@ async function repairMissingExecutable(server, software) {
     SET executable_path = ?, install_status = 'installed', install_progress = 100, install_message = ?
     WHERE id = ?
   `).run(targetPath, `Repaired missing executable from ${software.name} ${download.version || version}`, server.id);
+  invalidateJavaEula(server.id);
   appendLog(server.id, `[NexusPanel] Repaired missing executable: ${displayPath(targetPath)}`);
   return { repaired: true, path: targetPath, message: `Repaired executable at ${displayPath(targetPath)}` };
 }
 
 function publicAgentAnalysis(analysis) {
-  // eslint-disable-next-line no-unused-vars -- stripping the raw feature vector
+  // Strip the raw feature vector; the underscore marks the binding as unused.
   const { featureVector: _featureVector, ...payload } = analysis;
   return payload;
 }
@@ -4441,13 +4492,16 @@ const aiChat = createAiChat({
 app.use('/api/ai', aiChat.router);
 
 app.get('/api/overview', (req, res) => {
+  // Build the server list once: this endpoint is polled by every open panel,
+  // and it used to walk it a second time just to collect plugin ids.
+  const visibleServers = req.user ? serverRows(req.user, req) : [];
   const payload = {
     needsSetup: getUserCount() === 0,
     permissions,
     user: req.user ? publicUser(req.user) : null,
-    servers: req.user ? serverRows(req.user, req) : [],
+    servers: visibleServers,
     plugins: req.user && hasPermission(req.user, capabilities.PLUGINS_MANAGE, permissions.MANAGE_FILES)
-      ? pluginRows(req.user.role === 'owner' ? null : serverRows(req.user, req).map((server) => server.id))
+      ? pluginRows(req.user.role === 'owner' ? null : visibleServers.map((server) => server.id))
       : [],
     softwareCatalog: req.user && hasPermission(req.user, capabilities.SOFTWARE_MANAGE, permissions.MANAGE_SERVERS) ? softwareCatalog() : [],
     templates: req.user && hasPermission(req.user, capabilities.SERVER_MANAGE, permissions.MANAGE_SERVERS) && isHostEdition() ? templateRows() : [],
@@ -6136,6 +6190,7 @@ app.delete('/api/servers/:id', requirePermission(capabilities.SERVER_MANAGE, per
   closeWakeWatcher(server.id);
   db.prepare('DELETE FROM servers WHERE id = ?').run(server.id);
   serverSizeCache.delete(Number(server.id));
+  invalidateJavaEula(server.id);
   const removalError = await fs.promises.rm(assertInside(serversRoot, root), { recursive: true, force: true })
     .then(() => null)
     .catch((error) => error);
@@ -6269,6 +6324,7 @@ resolveDownload(selectedSoftware, version)
       SET install_status = 'installed', install_progress = 100, install_message = ?
       WHERE id = ?
     `).run(`Installed ${selectedSoftware.name} ${download.version}`, id);
+    invalidateJavaEula(id);
     appendLog(id, `[NexusPanel] Installed ${selectedSoftware.name} ${download.version}.`);
   })
   .catch((error) => {
@@ -7626,7 +7682,14 @@ app.post('/api/servers/:id/files/upload-chunk', requirePermission(capabilities.F
   if (!fs.existsSync(partialPath)) await fs.promises.writeFile(partialPath, Buffer.alloc(0));
   const handle = await fs.promises.open(partialPath, 'r+');
   try {
-    await handle.write(req.body, 0, req.body.length, offset);
+    // A positional write is allowed to complete short; looping keeps the
+    // partial file aligned with the offsets the client retries from.
+    let written = 0;
+    while (written < req.body.length) {
+      const { bytesWritten } = await handle.write(req.body, written, req.body.length - written, offset + written);
+      if (!bytesWritten) throw new Error('Failed to write the upload chunk to disk.');
+      written += bytesWritten;
+    }
   } finally {
     await handle.close();
   }
@@ -7757,12 +7820,18 @@ app.post('/api/servers/:id/files/copy', requirePermission(capabilities.FILES_MAN
   const destinationDir = safeServerFile(server, req.body.destination || '');
   const requested = Array.isArray(req.body.paths) ? req.body.paths : [req.body.path || ''];
   const copied = [];
-  await safeTimelinePoint(server, req, 'Before file copy', `Captured state before copying ${requested.length} item(s).`);
+  // Validate the whole batch before touching the disk: a folder copied into
+  // its own subtree recursed until the request died, and overwriting an
+  // existing name destroyed the older file without asking.
+  const plan = [];
   for (const relative of requested) {
     const source = safeServerFile(server, relative);
     if (!source.relative) return res.status(400).json({ error: 'Cannot copy the server root.' });
     const destination = safeServerFile(server, path.posix.join(destinationDir.relative.replaceAll('\\', '/'), path.basename(source.relative)));
-    if (source.absolute === destination.absolute) continue;
+    if (await assertFileDestinationFree(source.absolute, destination.absolute, 'copied')) plan.push({ source, destination });
+  }
+  await safeTimelinePoint(server, req, 'Before file copy', `Captured state before copying ${plan.length} item(s).`);
+  for (const { source, destination } of plan) {
     await fs.promises.cp(source.absolute, destination.absolute, { recursive: true, force: true });
     copied.push(destination.relative);
   }
@@ -7774,12 +7843,18 @@ app.post('/api/servers/:id/files/move', requirePermission(capabilities.FILES_MAN
   const destinationDir = safeServerFile(server, req.body.destination || '');
   const requested = Array.isArray(req.body.paths) ? req.body.paths : [req.body.path || ''];
   const moved = [];
-  await safeTimelinePoint(server, req, 'Before file move', `Captured state before moving ${requested.length} item(s).`);
+  // Same pre-flight as copy: validate every target first so a conflict cannot
+  // leave the selection half-moved (and give a readable message where Windows
+  // would have surfaced a bare EPERM from rename).
+  const plan = [];
   for (const relative of requested) {
     const source = safeServerFile(server, relative);
     if (!source.relative) return res.status(400).json({ error: 'Cannot move the server root.' });
     const destination = safeServerFile(server, path.posix.join(destinationDir.relative.replaceAll('\\', '/'), path.basename(source.relative)));
-    if (source.absolute === destination.absolute) continue;
+    if (await assertFileDestinationFree(source.absolute, destination.absolute, 'moved')) plan.push({ source, destination });
+  }
+  await safeTimelinePoint(server, req, 'Before file move', `Captured state before moving ${plan.length} item(s).`);
+  for (const { source, destination } of plan) {
     await fs.promises.mkdir(path.dirname(destination.absolute), { recursive: true });
     await fs.promises.rename(source.absolute, destination.absolute).catch(async (error) => {
       if (error.code !== 'EXDEV') throw error;
