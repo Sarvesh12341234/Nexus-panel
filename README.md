@@ -1,9 +1,21 @@
-# NexusPanel 1.0.0
+# NexusPanel 1.0.9
 
 NexusPanel is a Minecraft server management panel with a web console, file
 manager, backups, server configuration, and local repair tools. Linux game
 servers run under the ASF (Advanced Sandbox Fabric) isolation system, using
 per-server identities and kernel controls.
+
+## What's new in 1.0.9
+
+- Fixed AI chat discoverability and added clear disabled/setup states, visible
+  load errors, and retry guidance.
+- Improved hot-path performance with SQLite indexes, cached status data, and
+  bounded server-tree scanning and metadata work.
+- Fixed text-file previews, dashboard presence duplication, and authorization
+  scoping for presence data.
+- Removed blocking CPU detection and improved cross-platform CPU metrics.
+- Added regression coverage for performance, database migrations, and the
+  audited behavior.
 
 ## Install on a Linux VPS
 
@@ -14,14 +26,14 @@ first-run setup URL. It installs the local Needle repair runtime by default.
 **Normal edition:**
 
 ```bash
-curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/latest/download/nexuspanel-normal-v1.0.0-linux-installer.sh -o nexuspanel-install.sh
+curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/latest/download/nexuspanel-normal-v1.0.9-linux-installer.sh -o nexuspanel-install.sh
 sudo bash nexuspanel-install.sh
 ```
 
 **Host edition:**
 
 ```bash
-curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/latest/download/nexuspanel-host-v1.0.0-linux-installer.sh -o nexuspanel-host-install.sh
+curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/latest/download/nexuspanel-host-v1.0.9-linux-installer.sh -o nexuspanel-host-install.sh
 sudo bash nexuspanel-host-install.sh
 ```
 
@@ -30,7 +42,7 @@ panel listens on port **3000** by default; configure your firewall and reverse
 proxy for your deployment. To skip the optional Needle runtime, run the
 installer with `sudo env NEXUSPANEL_INSTALL_AI=no bash nexuspanel-install.sh`.
 
-The release installers use the `v1.0.0` source tag by default. The Linux panel
+The release installers use the `v1.0.9` source tag by default. The Linux panel
 service currently runs as root to provision separate locked server identities
 and ACLs; game servers run under those separate identities. Starts fail closed
 when the required ASF isolation or identity checks do not succeed.
