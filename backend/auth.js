@@ -311,7 +311,15 @@ function requirePermission(permission, fallbackLevel = 0) {
   };
 }
 
+// AI sessions remain subordinate to the authenticated panel login.
+function panelSessionDeadline(db, id, userId) {
+  const row = db.prepare('SELECT sessions.expires_at, sessions.last_seen_at, users.role FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = ? AND sessions.user_id = ?').get(id, userId);
+  if (!row || row.role !== 'owner') return 0;
+  return Math.min(Number(row.expires_at || 0), Number(row.last_seen_at || 0) + SESSION_IDLE_MS);
+}
+
 module.exports = {
+  panelSessionDeadline,
   SESSION_COOKIE,
   capabilities,
   permissions,

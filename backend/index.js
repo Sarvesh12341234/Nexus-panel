@@ -3397,7 +3397,7 @@ async function executeRequestedRepairTool(request, context) {
   return { actions, warnings };
 }
 
-async function runServerRepair(server, software, { applyOptimizations = false, allowModelTools = false, logs } = {}) {
+async function runServerRepair(server, software, { applyOptimizations = false, allowModelTools = false, externalCrashAdvice = false, logs } = {}) {
   const root = ensureServerDirs({ ...server, server_path: server.server_path || serverPath(server.id, server.name) });
   const actions = [];
   const warnings = [];
@@ -3421,6 +3421,14 @@ async function runServerRepair(server, software, { applyOptimizations = false, a
   );
   if (allowModelTools && runtimeStatus(server.id) === 'offline') {
     const candidates = panelRepairCandidates(diagnostics, missingSelectedExecutable).slice(0, 3);
+    if (externalCrashAdvice) {
+      const preferred=await aiChat.rankCrashCandidates(server.type,candidates,diagnostics).catch(()=>null);
+      if(preferred && aiChat.status().externalCrashAdvice && runtimeStatus(server.id)==='offline') {
+        const index=candidates.indexOf(preferred);
+        if(index>=0){candidates.splice(index,1);candidates.unshift(preferred);appendLog(server.id,'[NexusPanel] External AI ranked an existing validated crash candidate; local repair checks remain required.');}
+      }
+    }
+
     for (const candidate of candidates) {
       const modelRequest = await needle2Agent.suggestRepairTool(server.id, candidate).catch(() => null);
       if (modelRequest) {
@@ -4421,7 +4429,8 @@ async function ensureSoftwareRequirements(software, serverId, onProgress, versio
 
 const aiChat = createAiChat({
   db, dataDir: path.resolve(process.env.NEXUSPANEL_DATA_DIR || process.env.NEXUSPANEL_DATA_ROOT || dataRoot),
-  hashPassword, verifyPassword, requireAuth, getServer: getServerOr404,
+  hashPassword, verifyPassword, requireAuth, getServer: getServerOr404, getServerDirectory: ensureServerDirs,
+  getPanelSessionDeadline: (id, userId) => require('./auth').panelSessionDeadline(db, id, userId),
   executeTool: async (name, args, server, user, context) => {
     if (name === 'full_terminal') {
       logFixed({ serverId: server.id, category: 'security', title: 'AI full-access command', detail: 'A shell command was executed with panel service privileges.', source: 'ai-chat', actorUserId: user.id });
@@ -4493,6 +4502,51 @@ const aiChat = createAiChat({
       const command = String(args.command || '').toLowerCase(), argv = Array.isArray(args.args) ? args.args : [];
       if (!Object.hasOwn(allowed, command) || !allowed[command].some((permitted) => JSON.stringify(permitted) === JSON.stringify(argv))) throw new Error('Only fixed diagnostic terminal commands are available.');
       return runAgentTerminal(db, repairAgentSecret(), { command: args.command, args: args.args, server, purpose: 'ai-chat', timeoutMs: 8000 });
+    }
+    if (require('./ai_text_tools').names.has(name)) return require('./ai_text_tools').executeTextTool(name, args);
+    if (name === 'web_search') return require('./ai_nexus_search').nexusSearch(args, { signal: context?.signal });
+    if (name === 'read_web_page') return require('./ai_nexus_search').nexusPage(args, { signal: context?.signal });
+    if (name === 'search_images') return require('./ai_nexus_search').nexusImages(args, { signal: context?.signal });
+    if (name === 'server_runtime') return serverMetricsPayload(server);
+    if (['file_stat', 'make_directory', 'replace_in_file', 'search_files'].includes(name)) {
+      const target = safeServerFile(server, args.path || '');
+      if (name === 'file_stat') {
+        const stat = await fs.promises.stat(target.absolute);
+        return { path: target.relative, size: stat.size, type: stat.isDirectory() ? 'directory' : 'file', modifiedAt: stat.mtimeMs };
+      }
+      if (name === 'search_files') {
+        const query = String(args.query || '').toLowerCase();
+        if (!query || query.length > 200) throw new Error('Enter a filename search query.');
+        const queue = [target.relative], matches = []; let scanned = 0;
+        while (queue.length && scanned < 5000 && matches.length < 100) {
+          if (context?.signal?.aborted) throw new Error('Search cancelled.');
+          const directory = safeServerFile(server, queue.shift());
+          const children = await fs.promises.readdir(directory.absolute, { withFileTypes: true }).catch(() => []);
+          for (const child of children) {
+            if (++scanned > 5000 || matches.length >= 100) break;
+            const relative = path.posix.join(directory.relative.replaceAll('\\', '/'), child.name);
+            if (child.isSymbolicLink() || !isUserVisibleServerEntry(relative)) continue;
+            if (child.name.toLowerCase().includes(query)) matches.push({ path: relative, type: child.isDirectory() ? 'directory' : 'file' });
+            if (child.isDirectory()) queue.push(relative);
+          }
+        }
+        return { matches, scanned, truncated: queue.length > 0 || scanned >= 5000 || matches.length >= 100 };
+      }
+      if (!target.relative) throw new Error('Choose a path inside the selected server.');
+      const release = beginServerFileOperation(server.id);
+      try {
+        if (name === 'make_directory') { await fs.promises.mkdir(target.absolute, { recursive: true }); return { ok: true, path: target.relative }; }
+        const stat = await fs.promises.stat(target.absolute);
+        if (!stat.isFile() || stat.size > 128 * 1024 || !fileDescriptor(target.relative, stat.size).editable) throw new Error('Choose a text file under 128 KB.');
+        const old = String(args.oldText || ''), replacement = String(args.newText ?? '');
+        const contents = await fs.promises.readFile(target.absolute, 'utf8');
+        if (!old || contents.indexOf(old) < 0 || contents.indexOf(old, contents.indexOf(old) + 1) >= 0) throw new Error('Expected exactly one matching string.');
+        const updated = contents.replace(old, () => replacement);
+        if (Buffer.byteLength(updated) > 128 * 1024) throw new Error('Updated file exceeds 128 KB.');
+        await fs.promises.writeFile(target.absolute, updated, 'utf8');
+        logFixed({ serverId: server.id, category: 'files', title: 'AI edited file', detail: target.relative, source: 'ai-chat', actorUserId: user.id });
+        return { ok: true, path: target.relative, bytes: Buffer.byteLength(updated) };
+      } finally { release(); }
     }
     if (['list_files', 'read_file', 'write_file'].includes(name)) {
       const target = safeServerFile(server, args.path || '');
@@ -4791,6 +4845,7 @@ app.post('/api/password/reset', (req, res) => {
 });
 
 app.post('/api/logout', (req, res) => {
+  if (req.user?.session_id) aiChat.closeSession(req.user.session_id);
   const rawCookie = String(req.headers.cookie || '')
     .split(';')
     .map((item) => item.trim())
@@ -4819,6 +4874,7 @@ app.delete('/api/security/sessions/:id', requirePermission(capabilities.SECURITY
   if (!session || (Number(session.user_id) !== Number(req.user.id) && req.user.role !== 'owner')) {
     return res.status(404).json({ error: 'Session not found.' });
   }
+  aiChat.closeSession(session.id);
   db.prepare('DELETE FROM sessions WHERE id = ?').run(session.id);
   if (String(req.user.session_id) === String(session.id)) clearSessionCookie(res);
   logFixed({ category: 'security', title: 'Session revoked', detail: `Revoked a session for user #${session.user_id}.`, source: 'owner-action' });
@@ -6667,23 +6723,36 @@ app.get('/api/servers/:id/console/stream', requirePermission(capabilities.CONSOL
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
   const writeEvent = (event, payload) => {
-    res.write(`event: ${event}\n`);
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (res.writableEnded || res.destroyed) return;
+    // A slow mobile connection must not build an unbounded queue.
+    // EventSource reconnects and obtains a fresh snapshot if disconnected.
+    if (res.writableLength > 512 * 1024) { res.destroy(); return; }
+    res.write('event: ' + event + '\n' + 'data: ' + JSON.stringify(payload) + '\n\n');
   };
   const initialDetails = runtimeDetails(id);
   writeEvent('snapshot', { status: initialDetails.status, players: initialDetails.players, lines: consoleLogs(id).slice(-300) });
+  let pending = [], flushTimer = null;
+  const flush = () => {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = null;
+    if (!pending.length) return;
+    const lines = pending; pending = [];
+    writeEvent('lines', { lines });
+  };
   const unsubscribe = subscribeConsole(id, (line) => {
-    // Status and player counts arrive with the periodic metrics event. Avoid
-    // querying systemd for every log line during a busy startup.
-    writeEvent('line', { line });
+    pending.push(line);
+    if (pending.length >= 64) flush();
+    else if (!flushTimer) { flushTimer = setTimeout(flush, 16); flushTimer.unref?.(); }
   });
-  const heartbeat = setInterval(() => writeEvent('metrics', {
-    at: Date.now(),
-    server: serverMetricsPayload(target),
-  }), 1000);
+  const heartbeat = setInterval(() => {
+    if (res.writableNeedDrain || res.destroyed) return;
+    writeEvent('metrics', { at: Date.now(), server: serverMetricsPayload(target) });
+  }, 1000);
   heartbeat.unref();
-  req.on('close', () => {
+  res.on('close', () => {
     clearInterval(heartbeat);
+    if (flushTimer) clearTimeout(flushTimer);
+    pending = [];
     unsubscribe();
   });
 });
@@ -8424,7 +8493,7 @@ setExitHandler(async ({ server, software, code, signal, intentional, uptimeMs = 
       });
   let proactiveReport = null;
   if (!learnedRecovery && !targetedPropertyHeal) {
-    proactiveReport = await runServerRepair(current, software, { allowModelTools: true, logs: runLogs })
+    proactiveReport = await runServerRepair(current, software, { allowModelTools: aiChat.status().localCrashRepair, externalCrashAdvice: aiChat.status().externalCrashAdvice, logs: runLogs })
       .then((report) => {
         appendLog(current.id, `[NexusPanel] Proactive crash repair completed: ${report.summary}`);
         (report.concreteActions || []).forEach((action) => appendLog(current.id, `[NexusPanel] Repair action: ${action}`));

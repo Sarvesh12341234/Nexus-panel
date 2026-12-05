@@ -176,6 +176,12 @@
               <button class="danger" type="button" data-action="kill-server">Kill</button>
             </div>
             <div class="plugin-list" id="presencePanel"></div>
+            <div class="console-toolbar">
+              <span id="consoleConnection" role="status" class="muted">Disconnected</span>
+              <input id="consoleFilter" type="search" placeholder="Filter recent logs" aria-label="Filter recent logs">
+              <button id="consolePause" type="button" class="secondary" aria-pressed="false">Pause scroll</button>
+              <button id="consoleCopy" type="button" class="secondary">Copy logs</button>
+            </div>
             <div class="console-box" id="consoleBox"></div>
             <form class="command-row" id="commandForm">
               <input name="command" placeholder="/op @a or say Hello from NexusPanel">
