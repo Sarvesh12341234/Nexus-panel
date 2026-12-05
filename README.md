@@ -1,21 +1,26 @@
-# NexusPanel 1.0.9
+# NexusPanel 1.1.0 (preview)
 
 NexusPanel is a Minecraft server management panel with a web console, file
 manager, backups, server configuration, and local repair tools. Linux game
 servers run under the ASF (Advanced Sandbox Fabric) isolation system, using
 per-server identities and kernel controls.
 
-## What's new in 1.0.9
+## What's new in 1.1.0
 
-- Fixed AI chat discoverability and added clear disabled/setup states, visible
-  load errors, and retry guidance.
-- Improved hot-path performance with SQLite indexes, cached status data, and
-  bounded server-tree scanning and metadata work.
-- Fixed text-file previews, dashboard presence duplication, and authorization
-  scoping for presence data.
-- Removed blocking CPU detection and improved cross-platform CPU metrics.
-- Added regression coverage for performance, database migrations, and the
-  audited behavior.
+- Streaming AI chat, provider reasoning where supplied, custom API endpoints,
+  OpenCode CLI integration, and a mobile fullscreen workspace.
+- Optional encrypted named conversations, task plans, and bounded parallel
+  independent tool calls. Full-access sessions follow panel login expiry.
+- Linux process-group cancellation, streamed terminal output, and virtualized
+  console rows with filtering and copying.
+- Faster file-list rendering and structured NexusSearch web, page and image
+  discovery tools. NexusSearch is a separately deployed service on localhost
+  port 3005; it is not bundled with this release.
+- Optional external crash candidate ranking, with existing local validation
+  and restart limits retained.
+- All automated regression tests passed. Live OpenCode inference, full
+  physical-device verification, dynamic page rendering and image-pixel model
+  analysis remain incomplete. This is a preview, not the stable update channel.
 
 ## Install on a Linux VPS
 
@@ -26,14 +31,14 @@ first-run setup URL. It installs the local Needle repair runtime by default.
 **Normal edition:**
 
 ```bash
-curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/latest/download/nexuspanel-normal-v1.0.9-linux-installer.sh -o nexuspanel-install.sh
+curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/download/v1.1.0/nexuspanel-normal-v1.1.0-linux-installer.sh -o nexuspanel-install.sh
 sudo bash nexuspanel-install.sh
 ```
 
 **Host edition:**
 
 ```bash
-curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/latest/download/nexuspanel-host-v1.0.9-linux-installer.sh -o nexuspanel-host-install.sh
+curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/download/v1.1.0/nexuspanel-host-v1.1.0-linux-installer.sh -o nexuspanel-host-install.sh
 sudo bash nexuspanel-host-install.sh
 ```
 
@@ -42,7 +47,7 @@ panel listens on port **3000** by default; configure your firewall and reverse
 proxy for your deployment. To skip the optional Needle runtime, run the
 installer with `sudo env NEXUSPANEL_INSTALL_AI=no bash nexuspanel-install.sh`.
 
-The release installers use the `v1.0.9` source tag by default. The Linux panel
+The release installers use the `v1.1.0` source tag by default. The Linux panel
 service currently runs as root to provision separate locked server identities
 and ACLs; game servers run under those separate identities. Starts fail closed
 when the required ASF isolation or identity checks do not succeed.
