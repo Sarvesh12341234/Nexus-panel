@@ -144,6 +144,17 @@ let fileEntriesCache = [];
 let currentUpload = { path: '', size: 0, paused: false, canceled: false };
 let uploadProgressBroadcast = { timer: 0, pending: null, lastSentAt: 0 };
 let consoleStickToBottom = true;
+let consolePause = false;
+function consoleQuery() { return (document.querySelector('#consoleFilter')?.value || '').trim().toLowerCase(); }
+function consoleConnection(text) { const node = document.querySelector('#consoleConnection'); if (node) node.textContent = text; }
+function consoleLogLevel(line) {
+  const text = String(line);
+  if (/\b(?:ERROR|FATAL|SEVERE)\b/.test(text)) return 'error';
+  if (/\bWARN(?:ING)?\b/.test(text)) return 'warn';
+  if (/\bINFO\b/.test(text)) return 'info';
+  return 'plain';
+}
+
 let consoleRenderToken = 0;
 const versionCache = new Map();
 const dateFormatterCache = new Map();
@@ -2546,14 +2557,48 @@ function prepareConsoleShell(server) {
   }
 }
 
+let consoleWindow = { serverId: '', lines: [], start: -1, end: -1, signature: '' };
+const CONSOLE_ROW_HEIGHT = 24;
+function consoleVisibleRange(length, scrollTop, viewport, rowHeight = CONSOLE_ROW_HEIGHT) {
+  const start = Math.max(0, Math.min(length, Math.floor(scrollTop / rowHeight) - 8));
+  const end = Math.min(length, Math.max(start, Math.ceil((scrollTop + viewport) / rowHeight) + 8));
+  return { start, end };
+}
+function drawConsoleWindow() {
+  const box = elements.consoleBox;
+  if (!box || box.dataset.serverId !== consoleWindow.serverId || !box.querySelector('.console-virtual-list')) return;
+  const { start, end } = consoleVisibleRange(consoleWindow.lines.length, box.scrollTop, box.clientHeight);
+  if (start === consoleWindow.start && end === consoleWindow.end) return;
+  consoleWindow.start = start; consoleWindow.end = end;
+  const list = box.querySelector('.console-virtual-list');
+  const fragment = document.createDocumentFragment();
+  const top = document.createElement('div'); top.style.height = `${start * CONSOLE_ROW_HEIGHT}px`; top.setAttribute('aria-hidden','true'); fragment.append(top);
+  for (let i = start; i < end; i++) {
+    const line = consoleWindow.lines[i], row = document.createElement('div');
+    row.className = 'console-log-row'; row.dataset.level = consoleLogLevel(line);
+    row.textContent = formatConsoleLine(line); row.title = row.textContent;
+    row.setAttribute('aria-posinset', String(i + 1)); row.setAttribute('aria-setsize', String(consoleWindow.lines.length)); row.setAttribute('role','listitem');
+    fragment.append(row);
+  }
+  const bottom = document.createElement('div'); bottom.style.height = `${(consoleWindow.lines.length-end)*CONSOLE_ROW_HEIGHT}px`; bottom.setAttribute('aria-hidden','true'); fragment.append(bottom);
+  list.replaceChildren(fragment);
+}
 function renderConsoleLines(lines, server) {
-  if (!elements.consoleBox) return;
-  const consoleSignature = `${server?.id || 0}:${lines.length}:${lines.at(-1) || ''}`;
-  if (elements.consoleBox.dataset.rendered === consoleSignature) return;
-  elements.consoleBox.innerHTML = lines.map((line) => `<div>${escapeHtml(formatConsoleLine(line))}</div>`).join('');
-  elements.consoleBox.dataset.rendered = consoleSignature;
-  elements.consoleBox.dataset.serverId = String(server?.id || '');
-  if (consoleStickToBottom) elements.consoleBox.scrollTop = elements.consoleBox.scrollHeight;
+  const box = elements.consoleBox; if (!box) return;
+  const query = consoleQuery(), id = String(server?.id || '');
+  const filtered = lines.filter(line => !query || String(line).toLowerCase().includes(query));
+  const signature = `${id}:${query}:${filtered.length}:${filtered[0] || ''}:${filtered.at(-1) || ''}`;
+  if (consoleWindow.signature === signature && box.dataset.rendered === signature && box.querySelector('.console-virtual-list')) return;
+  const previousTop = box.scrollTop;
+  const same = consoleWindow.serverId === id;
+  const oldAnchor = same ? consoleWindow.lines[Math.floor(previousTop/CONSOLE_ROW_HEIGHT)] : undefined;
+  consoleWindow = { serverId:id, lines:filtered, start:-1, end:-1, signature };
+  box.dataset.rendered = signature; box.dataset.serverId = id;
+  const list = document.createElement('div'); list.className = 'console-virtual-list'; list.setAttribute('role','list');
+  box.replaceChildren(list); list.style.minHeight = `${filtered.length*CONSOLE_ROW_HEIGHT}px`;
+  const anchorIndex = oldAnchor === undefined ? -1 : filtered.indexOf(oldAnchor);
+  box.scrollTop = consoleStickToBottom && !consolePause ? box.scrollHeight : same ? (anchorIndex >= 0 ? anchorIndex * CONSOLE_ROW_HEIGHT + previousTop % CONSOLE_ROW_HEIGHT : previousTop) : 0;
+  drawConsoleWindow();
 }
 
 function closeConsoleStream() {
@@ -2563,6 +2608,7 @@ function closeConsoleStream() {
   state.consoleStream = null;
   state.consoleStreamServerId = null;
   state.consoleStreamReady = false;
+  consoleConnection('Disconnected');
 }
 
 function showConsoleSwitchImmediately() {
@@ -2583,6 +2629,8 @@ function openConsoleStream(server) {
   state.consoleStreamReady = false;
   const stream = new EventSource(`/api/servers/${encodeURIComponent(server.id)}/console/stream`);
   state.consoleStream = stream;
+  consoleConnection('Connecting…');
+  stream.onopen = () => { if (state.consoleStream === stream) consoleConnection('Live'); };
   stream.addEventListener('snapshot', (event) => {
     if (state.activeView !== 'console' || state.activeServerId !== server.id) return;
     state.consoleStreamReady = true;
@@ -2598,24 +2646,21 @@ function openConsoleStream(server) {
     renderConsoleLines(lines, server);
     syncConsoleActionButtons(server, payload.status || server.status);
   });
-  stream.addEventListener('line', (event) => {
+  const receiveLines = (event) => {
     if (state.activeView !== 'console' || state.activeServerId !== server.id) return;
     state.consoleStreamReady = true;
     const payload = safeJsonParse(event.data);
-    const line = payload.line;
-    if (!line) return;
+    const incoming = Array.isArray(payload.lines) ? payload.lines : payload.line ? [payload.line] : [];
+    if (!incoming.length) return;
     const lines = state.consoleLineCache[server.id] || [];
-    lines.push(line);
-    while (lines.length > 600) lines.shift();
+    lines.push(...incoming);
+    if (lines.length > 600) lines.splice(0, lines.length - 600);
     state.consoleLineCache[server.id] = lines;
-    appendConsoleImmediate(line, server.id);
+    appendConsoleImmediate(incoming.at(-1), server.id);
     elements.consoleBox.dataset.serverId = String(server.id);
-    if (payload.status && server.status !== payload.status) {
-      server.status = payload.status;
-      renderStats();
-      updateLiveServerDom();
-    }
-  });
+  };
+  stream.addEventListener('line', receiveLines);
+  stream.addEventListener('lines', receiveLines);
   stream.addEventListener('ping', (event) => {
     if (state.activeView !== 'console' || state.activeServerId !== server.id) return;
     const payload = safeJsonParse(event.data);
@@ -2634,7 +2679,8 @@ function openConsoleStream(server) {
     syncConsoleActionButtons(server, payload.server?.status || server.status);
   });
   stream.onerror = () => {
-    state.consoleStreamReady = false;
+    if (state.consoleStream !== stream) return;
+    state.consoleStreamReady = false; consoleConnection('Reconnecting…');
   };
   return true;
 }
@@ -2754,26 +2800,13 @@ async function loadPluginMarketplace({ featured = false } = {}) {
 }
 
 function appendConsoleImmediate(line, serverId = state.activeServerId) {
-  if (!elements.consoleBox || !line) return;
-  state.consolePendingLines.push({ line: String(line), serverId: Number(serverId) });
-  if (state.consolePendingLines.length > 600) state.consolePendingLines.splice(0, state.consolePendingLines.length - 600);
+  if (!elements.consoleBox || !line || Number(serverId) !== Number(state.activeServerId)) return;
   if (state.consoleRenderFrame) return;
-  const schedule = window.requestAnimationFrame || ((callback) => window.setTimeout(callback, 16));
+  const schedule = window.requestAnimationFrame || (callback => window.setTimeout(callback, 16));
   state.consoleRenderFrame = schedule(() => {
     state.consoleRenderFrame = 0;
-    const pending = state.consolePendingLines.splice(0)
-      .filter((item) => item.serverId === Number(state.activeServerId));
-    if (!pending.length || !elements.consoleBox || state.activeView !== 'console') return;
-    const fragment = document.createDocumentFragment();
-    for (const item of pending) {
-      const row = document.createElement('div');
-      row.textContent = formatConsoleLine(item.line);
-      fragment.append(row);
-    }
-    elements.consoleBox.dataset.rendered = '';
-    elements.consoleBox.append(fragment);
-    while (elements.consoleBox.childElementCount > 600) elements.consoleBox.firstElementChild?.remove();
-    if (consoleStickToBottom) elements.consoleBox.scrollTop = elements.consoleBox.scrollHeight;
+    if (state.activeView !== 'console' || Number(state.activeServerId) !== Number(serverId)) return;
+    renderConsoleLines(state.consoleLineCache[serverId] || [], activeServer());
   });
 }
 
@@ -2979,7 +3012,7 @@ async function renderFiles() {
     }
     return;
   }
-  fileSearchController = query ? new AbortController() : null;
+  fileSearchController = new AbortController();
   const currentFolderPath = editorWasOpen
     ? filePath.split('/').slice(0, -1).join('/')
     : filePath;
@@ -2990,8 +3023,8 @@ async function renderFiles() {
     ? `/api/servers/${server.id}/files/search?q=${encodeURIComponent(query)}&mode=${encodeURIComponent(fileSearchMode)}&path=${encodeURIComponent(searchScopePath)}`
     : `/api/servers/${server.id}/files?path=${encodeURIComponent(filePath)}`;
   const skeletonDelay = setTimeout(() => { if (renderToken === fileRenderToken) showFileSkeleton(); }, 180);
-  const data = await api(endpoint, { signal: fileSearchController?.signal, timeoutMs: query ? 120000 : 0 }).catch((error) => {
-    if (error.name !== 'AbortError') showToast(error.message);
+  const data = await api(endpoint, { signal: fileSearchController?.signal, timeoutMs: query ? 120000 : 30000 }).catch((error) => {
+    if (error.name !== 'AbortError' && renderToken === fileRenderToken) showToast(error.message);
     return null;
   }).finally(() => clearTimeout(skeletonDelay));
   if (renderToken !== fileRenderToken || requestId !== fileSearchRequestId || activeServer()?.id !== server.id) return;
@@ -3211,6 +3244,20 @@ function renderFileEntries(entries = [], emptyText = 'Folder is empty. Create a 
     return;
   }
 
+  // On first render, parse the complete directory in one detached fragment.
+  // Subsequent refreshes retain the incremental reconciliation below.
+  if (entries.length && existingRows.size === 0) {
+    const valid = entries.filter(entry => String(entry?.path || ''));
+    const template = document.createElement('template');
+    template.innerHTML = valid.map(entry => fileEntryMarkup(entry, selectedPaths)).join('');
+    const rows = template.content.querySelectorAll('[data-file-row]');
+    rows.forEach((row, index) => { row.dataset.entrySignature = fileEntrySignature(valid[index]); });
+    list.replaceChildren(template.content);
+    applyFileManagerLayout();
+    list.scrollTop = scrollTop;
+    return;
+  }
+
   // Update rows in place. Rows whose metadata did not change are never
   // detached: a blanket innerHTML = '' used to reset focus, hover state and
   // scroll anchoring at the top of large folders. Changed rows are replaced
@@ -3366,6 +3413,28 @@ function applyFileManagerLayout() {
 
 let aiRenderSerial = 0;
 let aiExpiryTimer = 0;
+const aiThreadSelection = new Map();
+function selectedAiThread(server) { return aiThreadSelection.get(String(server?.id)) || ''; }
+function aiHistoryUrl(server) { const params=new URLSearchParams({serverId:String(server.id)});const thread=selectedAiThread(server);if(thread)params.set('threadId',thread);return `/api/ai/history?${params}`; }
+function aiThreadMarkup(threads,selected) {
+  return `<div class="ai-thread-toolbar"><label>Conversation <select id="aiThreadSelect"><option value="" ${!selected?'selected':''}>Default conversation</option>${threads.map(thread=>`<option value="${escapeHtml(thread.id)}" ${thread.id===selected?'selected':''}>${escapeHtml(thread.title)}</option>`).join('')}</select></label><button type="button" class="secondary" data-action="ai-thread-new">New</button><button type="button" class="secondary" data-action="ai-thread-rename" ${!selected?'disabled':''}>Rename</button><button type="button" class="secondary" data-action="ai-thread-delete" ${!selected?'disabled':''}>Delete</button></div>`;
+}
+
+function updateAiViewport() {
+  const shell = document.querySelector('.ai-expanded');
+  if (!shell || !window.visualViewport) return;
+  shell.style.setProperty('--ai-viewport-height', `${Math.floor(window.visualViewport.height)}px`);
+  shell.style.setProperty('--ai-viewport-top', `${Math.max(0, Math.floor(window.visualViewport.offsetTop))}px`);
+}
+window.visualViewport?.addEventListener('resize', updateAiViewport);
+window.visualViewport?.addEventListener('scroll', updateAiViewport);
+
+function aiTaskPlanMarkup(tasks) {
+  const items = Array.isArray(tasks) ? tasks.slice(0, 20) : [];
+  const labels = { pending: 'Pending', in_progress: 'In progress', completed: 'Completed', blocked: 'Blocked' };
+  return items.length ? `<details class="ai-task-plan" open><summary>Task plan · ${items.filter(item => item.status === 'completed').length}/${items.length}</summary><ul>${items.map(item => `<li><span>${escapeHtml(item.title)}</span><small>${escapeHtml(labels[item.status] || 'Pending')}</small></li>`).join('')}</ul></details>` : '';
+}
+
 
 function updateAiAttachment(textarea) {
   const form = textarea?.form;
@@ -3386,6 +3455,11 @@ async function renderAiChat({ force = false } = {}) {
   const panel = document.querySelector('#aiChatPanel');
   const server = activeServer();
   if (!panel) return;
+  const wasExpanded = Boolean(panel.querySelector('.ai-expanded'));
+  const oldMessages = panel.querySelector('#aiMessages');
+  const previousScroll = panel.dataset.aiServer === String(server?.id) && oldMessages ? oldMessages.scrollTop : null;
+  const wasNearBottom = !oldMessages || oldMessages.scrollHeight - oldMessages.scrollTop - oldMessages.clientHeight < 120;
+
   const previous = panel.querySelector('#aiChatForm textarea');
   if (!force && previous && panel.dataset.aiServer === String(server?.id) && Number(panel.dataset.aiExpiresAt) > Date.now() && (document.activeElement === previous || previous.form.dataset.aiPending === '1')) return;
   const draft = previous && panel.dataset.aiServer === String(server?.id) ? { text: previous.value, image: previous.dataset.attachedImage, name: previous.dataset.attachedImageName } : null;
@@ -3414,7 +3488,7 @@ async function renderAiChat({ force = false } = {}) {
     return;
   }
   if (!config.expiresAt || config.expiresAt <= Date.now()) {
-    panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">Private session</p><h2>Unlock AI chat</h2></div></div><div class="ai-chat-body"><p class="muted">${config.passwordConfigured ? 'Enter your AI password.' : 'Choose an AI password for future sessions.'} The session and history expire after 10 minutes of inactivity.</p><form id="aiUnlockForm" class="ai-unlock-form"><label>AI password <input name="password" type="password" minlength="12" maxlength="200" autocomplete="current-password" required placeholder="AI password"></label><button type="submit">${config.passwordConfigured ? 'Unlock' : 'Set password and unlock'}</button></form></div></div>`;
+    panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">Private session</p><h2>Unlock AI chat</h2></div></div><div class="ai-chat-body"><p class="muted">${config.passwordConfigured ? 'Enter your AI password.' : 'Choose an AI password for future sessions.'} Standard sessions expire after 10 minutes of inactivity; full-access sessions stay unlocked until stopped or your panel login expires.</p><form id="aiUnlockForm" class="ai-unlock-form"><label>AI password <input name="password" type="password" minlength="12" maxlength="200" autocomplete="current-password" required placeholder="AI password"></label><button type="submit">${config.passwordConfigured ? 'Unlock' : 'Set password and unlock'}</button></form></div></div>`;
     panel.removeAttribute('aria-busy');
     return;
   }
@@ -3423,9 +3497,14 @@ async function renderAiChat({ force = false } = {}) {
     panel.removeAttribute('aria-busy');
     return;
   }
-  let history;
+  let history, threads = [];
   try {
-    history = await api(`/api/ai/history?serverId=${encodeURIComponent(server.id)}`);
+    if (config.saveHistory) {
+      const data=await api(`/api/ai/threads?serverId=${encodeURIComponent(server.id)}`);
+      threads=Array.isArray(data.threads)?data.threads:[];
+      if(selectedAiThread(server)&&!threads.some(thread=>thread.id===selectedAiThread(server)))aiThreadSelection.delete(String(server.id));
+    } else aiThreadSelection.delete(String(server.id));
+    history = await api(aiHistoryUrl(server));
   } catch (error) {
     if (serial !== aiRenderSerial || state.activeView !== 'ai') return;
     if (error.status === 401) {
@@ -3456,16 +3535,17 @@ async function renderAiChat({ force = false } = {}) {
       let result = step.result;
       let isError = false;
       try { const parsed = JSON.parse(result); result = JSON.stringify(parsed, null, 2); isError = parsed.error !== undefined; } catch {}
-      return `<div class="ai-tool-call"><div class="ai-tool-call-header"><span class="ai-tool-call-icon">${getToolIcon(step.tool)}</span><span class="ai-tool-call-name">${escapeHtml(step.tool.replaceAll('_', ' '))}</span><span class="ai-tool-call-status ${isError ? 'failed' : 'completed'}">${isError ? 'Failed' : 'Completed'}</span></div>${step.args ? `<div class="ai-tool-call-args">${escapeHtml(JSON.stringify(step.args, null, 2))}</div>` : ''}<div class="ai-tool-call-result ${isError ? 'error' : ''}">${escapeHtml(result)}</div></div>`;
+      return `<details class="ai-tool-call"><summary class="ai-tool-call-header"><span class="ai-tool-call-icon">${getToolIcon(step.tool)}</span><span class="ai-tool-call-name">${escapeHtml(step.tool.replaceAll('_', ' '))}</span><span class="ai-tool-call-status ${isError ? 'failed' : 'completed'}">${isError ? 'Failed' : 'Completed'}</span></summary>${step.args ? `<div class="ai-tool-call-args">${escapeHtml(JSON.stringify(step.args, null, 2))}</div>` : ''}<div class="ai-tool-call-result ${isError ? 'error' : ''}">${escapeHtml(result)}</div></details>`;
     }).join('')}</div>` : '';
     const images = entry.images?.length ? `<div class="ai-images">${entry.images.filter((img) => /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(img)).map((img) => `<img src="${escapeHtml(img)}" alt="Attached image" loading="lazy">`).join('')}</div>` : '';
     return `<div class="ai-row ${isUser ? 'is-user' : 'is-assistant'}"><span class="ai-avatar">${isUser ? 'You' : 'AI'}</span><div class="ai-bubble">${thinkingHtml}<div class="ai-bubble-text">${escapeHtml(content)}</div>${pluginSummary}${images}${steps}</div></div>`;
   }).join('') : '<div class="ai-empty"><p class="empty-state">Ask about this server or request a repair.</p></div>';
-  panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</p><h2>AI chat</h2><p class="muted">${escapeHtml(server.name)} · expires ${escapeHtml(new Date(history.expiresAt).toLocaleTimeString())}</p></div><button type="button" class="secondary" data-action="ai-lock">Lock and clear</button></div><p class="ai-notice muted">${config.fullAccess ? "Full access is enabled: the assistant can run shell commands with panel service privileges across the host." : "The assistant can read server files and logs, edit text files while stopped, send server console commands, and run limited diagnostics."} Content used in the chat is sent to your provider.</p><div class="ai-messages" id="aiMessages">${bubbles}</div><form id="aiChatForm" class="ai-composer"><div class="ai-compose-toolbar"><button type="button" class="ai-attach" data-action="ai-attach-image" aria-label="Attach image">📷</button><span class="ai-model-badge">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</span></div><textarea name="message" rows="1" maxlength="12000" required placeholder="Message AI… (Enter to send, Shift+Enter for a new line)"></textarea><button type="submit" aria-label="Send message">Send</button></form></div>`;
+  panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</p><h2>AI chat</h2><p class="muted">${escapeHtml(server.name)} · ${config.fullAccess ? 'Full access · until stopped or signed out' : 'expires ' + escapeHtml(new Date(history.expiresAt).toLocaleTimeString())}</p></div><div class="ai-header-actions"><button type="button" class="secondary" data-action="ai-fullscreen" aria-label="Toggle fullscreen" aria-pressed="false">⛶</button><button type="button" class="secondary" data-action="ai-lock">Stop session</button><button type="button" class="secondary" data-action="ai-clear-history">Clear chat</button></div></div><p class="ai-notice muted">${config.fullAccess ? "Full access is enabled: the assistant can run shell commands with panel service privileges across the host." : "The assistant can read server files and logs, edit text files while stopped, send server console commands, and run limited diagnostics."} Content used in the chat is sent to your provider.</p>${config.saveHistory ? aiThreadMarkup(threads,selectedAiThread(server)) : ''}<div id="aiTaskPlan">${aiTaskPlanMarkup(history.tasks)}</div><div class="ai-messages" id="aiMessages">${bubbles}</div><form id="aiChatForm" class="ai-composer"><div class="ai-compose-toolbar"><button type="button" class="ai-attach" data-action="ai-attach-image" aria-label="Attach image">📷</button><span class="ai-model-badge">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</span></div><textarea name="message" rows="1" maxlength="12000" required placeholder="Message AI… (Enter to send, Shift+Enter for a new line)"></textarea><div class="ai-send-actions"><button type="button" class="secondary" data-action="ai-stop-stream" hidden>Stop</button><button type="submit" aria-label="Send message">Send</button></div></form></div>`;
   panel.removeAttribute('aria-busy');
-  const messages = panel.querySelector('#aiMessages'); if (messages) messages.scrollTop = messages.scrollHeight;
+  const messages = panel.querySelector('#aiMessages'); if (messages) messages.scrollTop = wasNearBottom || previousScroll === null ? messages.scrollHeight : previousScroll;
   panel.dataset.aiServer = String(server.id);
   panel.dataset.aiExpiresAt = String(history.expiresAt);
+  if (wasExpanded) panel.querySelector('[data-action="ai-fullscreen"]')?.click();
   const composer = panel.querySelector('#aiChatForm textarea');
   if (composer) {
     if (draft) { composer.value = draft.text; if (draft.image) { composer.dataset.attachedImage = draft.image; composer.dataset.attachedImageName = draft.name || 'image'; composer.required = false; } }
@@ -3478,7 +3558,7 @@ async function renderAiChat({ force = false } = {}) {
     grow();
   }
   clearTimeout(aiExpiryTimer);
-  aiExpiryTimer = setTimeout(() => { if (state.activeView === 'ai') renderAiChat({ force: true }).catch((error) => showToast(error.message)); }, Math.max(0, history.expiresAt - Date.now()) + 50);
+  if (!config.fullAccess) aiExpiryTimer = setTimeout(() => { if (state.activeView === 'ai') renderAiChat({ force: true }).catch((error) => showToast(error.message)); }, Math.max(0, history.expiresAt - Date.now()) + 50);
 }
 
 function renderSettings() {
@@ -3564,10 +3644,14 @@ function renderSettings() {
     </form>
     ${state.user?.role === 'owner' ? `
     <form class="settings-group ai-settings" id="aiSettingsForm">
-      <div><strong>AI chat</strong><p class="muted">Optional owner-only chat. Messages, selected server files and logs used by the assistant are sent to your chosen provider. Sessions and chat history expire after 10 minutes of inactivity.</p></div>
+      <div><strong>AI chat</strong><p class="muted">Optional owner-only chat. Messages, selected server files and logs used by the assistant are sent to your chosen provider. Standard sessions expire after 10 minutes of inactivity. Full access stays unlocked until stopped or panel login expiry.</p></div>
       <label class="switch"><input name="enabled" type="checkbox" ${state.aiConfig?.enabled ? 'checked' : ''}><span></span>Enable AI chat</label>
-      <label>Provider <select name="provider" id="aiProvider"><option value="openai" ${state.aiConfig?.provider === 'openai' ? 'selected' : ''}>OpenAI</option><option value="nvidia" ${state.aiConfig?.provider === 'nvidia' ? 'selected' : ''}>NVIDIA</option><option value="anthropic" ${state.aiConfig?.provider === 'anthropic' ? 'selected' : ''}>Claude / Anthropic</option></select></label>
-      <label>Model <select name="model" id="aiModelSelect" required><option value="${escapeHtml(state.aiConfig?.model || '')}">${escapeHtml(state.aiConfig?.model || 'Load models after entering an API key')}</option></select></label>
+      <label class="switch"><input name="saveHistory" type="checkbox" ${state.aiConfig?.saveHistory ? 'checked' : ''}><span></span>Save conversation text securely across sessions</label><p class="muted">Saved text may contain private information. Clear chat removes the saved copy for the selected server. Attachments and tool activity are not saved.</p>
+      <label class="switch"><input name="localCrashRepair" type="checkbox" ${state.aiConfig?.localCrashRepair !== false ? 'checked' : ''}><span></span>Local AI-assisted crash repair</label><p class="muted">During existing automatic recovery, allow the built-in Needle repair model to suggest validated repair actions. Turning this off retains deterministic crash recovery. This does not send crash logs to the chat API provider.</p>
+      <label class="switch"><input name="externalCrashAdvice" type="checkbox" ${state.aiConfig?.externalCrashAdvice ? 'checked' : ''}><span></span>External AI crash advice</label><p class="muted">With local AI-assisted crash repair and server auto-restart enabled, send only diagnostic identifiers and validated candidate IDs to the selected API model. The model can prioritize candidates; local checks and restart limits still control recovery. OpenCode is not supported for unattended advice.</p>
+      <label>Provider <select name="provider" id="aiProvider"><option value="openai" ${state.aiConfig?.provider === 'openai' ? 'selected' : ''}>OpenAI</option><option value="nvidia" ${state.aiConfig?.provider === 'nvidia' ? 'selected' : ''}>NVIDIA</option><option value="anthropic" ${state.aiConfig?.provider === 'anthropic' ? 'selected' : ''}>Claude / Anthropic</option><option value="custom" ${state.aiConfig?.provider === 'custom' ? 'selected' : ''}>Custom OpenAI-compatible API</option><option value="opencode" ${state.aiConfig?.provider === 'opencode' ? 'selected' : ''}>OpenCode CLI (free models)</option></select></label>
+      <label>Custom API base URL <input name="baseUrl" type="url" placeholder="https://provider.example/v1" value="${escapeHtml(state.aiConfig?.baseUrl || '')}"></label>
+      <label>Model <input name="model" id="aiModelSelect" list="aiModelOptions" required value="${escapeHtml(state.aiConfig?.model || '')}" placeholder="Type a model ID or load models"><datalist id="aiModelOptions"></datalist></label>
       <label>API key <input name="apiKey" id="aiProviderKey" type="password" autocomplete="new-password" placeholder="${state.aiConfig?.keyConfigured ? 'Saved — leave blank to keep' : 'Paste provider API key'}"></label>
       <button type="button" class="secondary" data-action="ai-load-models">Load available models</button>
       <span class="muted" id="aiModelsStatus" aria-live="polite"></span>
@@ -3674,6 +3758,7 @@ document.addEventListener('submit', async (event) => {
   const form = event.target;
   if (!['aiSettingsForm', 'aiFullAccessForm', 'aiPasswordForm', 'aiUnlockForm', 'aiChatForm'].includes(form.id)) return;
   event.preventDefault();
+  if (form.id === 'aiChatForm' && form.dataset.aiPending === '1') return;
   const button = form.querySelector('button[type="submit"]');
   if (button) button.disabled = true;
   try {
@@ -3766,22 +3851,25 @@ document.addEventListener('submit', async (event) => {
         if (!box) return false;
         return box.scrollHeight - box.scrollTop - box.clientHeight < 120;
       };
+      let scrollFrame = 0;
       const scrollToBottom = (force = false) => {
         if (!messagesContainer) return;
         if (!force && !nearBottom()) return;
-        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; messagesContainer.scrollTop = messagesContainer.scrollHeight; });
       };
       const hideStatus = () => { if (liveStatus) liveStatus.hidden = true; };
       const appendThinking = (chunk) => {
+        const follow = nearBottom();
         streamedThinking += chunk;
-        if (liveThinking) liveThinking.hidden = false;
+        if (liveThinking) { if (liveThinking.hidden) liveThinking.open = true; liveThinking.hidden = false; }
         if (liveThinkingContent) liveThinkingContent.textContent = streamedThinking;
-        scrollToBottom();
+        if (follow) scrollToBottom(true);
       };
       const appendText = (chunk) => {
+        const follow = nearBottom();
         streamedText += chunk;
         if (liveText) liveText.textContent = streamedText;
-        scrollToBottom();
+        if (follow) scrollToBottom(true);
       };
       let streamedText = '';
       // Reasoning deltas are buffered here. Without this the first reasoning
@@ -3789,16 +3877,19 @@ document.addEventListener('submit', async (event) => {
       // AI request halfway through streaming its answer.
       let streamedThinking = '';
       const upsertToolCall = (data, running) => {
+        const follow = nearBottom();
         let node = toolCallNodes.get(data.id);
         if (!node) {
-          node = document.createElement('div');
+          node = document.createElement('details');
           node.className = 'ai-tool-call';
+          node.open = running;
+          if (running) node.dataset.startedAt = String(performance.now());
           node.innerHTML = `
-            <div class="ai-tool-call-header">
+            <summary class="ai-tool-call-header">
               <span class="ai-tool-call-icon">${getToolIcon(data.tool)}</span>
               <span class="ai-tool-call-name">${escapeHtml(String(data.tool || '').replaceAll('_', ' '))}</span>
               <span class="ai-tool-call-status ${running ? 'running' : 'completed'}">${running ? 'Running' : 'Completed'}</span>
-            </div>
+            </summary>
             <div class="ai-tool-call-args"></div>
             <div class="ai-tool-call-result" hidden></div>
           `;
@@ -3807,7 +3898,8 @@ document.addEventListener('submit', async (event) => {
         }
         const status = node.querySelector('.ai-tool-call-status');
         if (status) {
-          status.textContent = running ? 'Running' : (data.error ? 'Failed' : 'Completed');
+          const elapsed = node.dataset.startedAt === undefined ? NaN : Number(node.dataset.startedAt);
+          status.textContent = running ? 'Running' : (data.error ? 'Failed' : 'Completed') + (Number.isFinite(data.durationMs) || Number.isFinite(elapsed) ? ' · ' + ((Number.isFinite(data.durationMs) ? data.durationMs : performance.now() - elapsed) / 1000).toFixed(1) + 's' : '');
           status.className = `ai-tool-call-status ${running ? 'running' : (data.error ? 'failed' : 'completed')}`;
         }
         const argsNode = node.querySelector('.ai-tool-call-args');
@@ -3820,18 +3912,73 @@ document.addEventListener('submit', async (event) => {
           resultNode.textContent = result;
           resultNode.classList.toggle('error', Boolean(data.error));
         }
-        scrollToBottom();
+        if (follow) scrollToBottom(true);
       };
       
       try {
-        // Use the JSON endpoint (reliable, worked before streaming was added).
-        // The response includes reply, thinking, and steps — we render them
-        // into the live UI row below (thinking block, tool call cards, text).
-        const response = await api('/api/ai/chat', { method: 'POST', timeoutMs: 300000, body: JSON.stringify({ serverId: server.id, message, attachedImage, attachedImageName }) });
-        hideStatus();
-        if (response?.thinking) appendThinking(response.thinking);
-        if (response?.reply) appendText(response.reply);
-        for (const step of response?.steps || []) upsertToolCall({ id: `${step.tool}-${Math.random()}`, tool: step.tool, args: step.args, result: step.result, error: (() => { try { return Boolean(JSON.parse(step.result).error); } catch { return false; } })() }, false);
+        const controller = new AbortController();
+        const stop = form.querySelector('[data-action="ai-stop-stream"]');
+        if (stop) { stop.hidden = false; stop.onclick = () => controller.abort(); }
+        const timer = state.aiConfig?.fullAccess ? null : setTimeout(() => controller.abort(), 600000);
+        let finished = false;
+        try {
+          const response = await fetch('/api/ai/chat/stream', {
+            method: 'POST', credentials: 'include', cache: 'no-store',
+            headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-NexusPanel-Request': '1' },
+            body: JSON.stringify({ serverId: server.id, threadId: selectedAiThread(server) || undefined, message, attachedImage, attachedImageName }),
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            const error = new Error(data.error || 'AI request failed (' + response.status + ')');
+            error.status = response.status; throw error;
+          }
+          if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw new Error('AI streaming is unavailable. Check the panel reverse proxy.');
+          const reader = response.body.getReader(), decoder = new TextDecoder();
+          let buffer = '';
+          const handle = (frame) => {
+            let event = '', lines = [];
+            for (const line of frame.split(/\r?\n/)) {
+              if (line.startsWith('event:')) event = line.slice(6).trim();
+              if (line.startsWith('data:')) lines.push(line.slice(5).trimStart());
+            }
+            if (!lines.length) return;
+            const data = JSON.parse(lines.join('\n'));
+            if (event === 'start') liveStatus.querySelector('.ai-thinking-text').textContent = 'Working…';
+            if (event === 'status') { liveStatus.hidden = false; liveStatus.querySelector('.ai-thinking-text').textContent = data.text; }
+            if (event === 'thinking') { hideStatus(); appendThinking(data.text || ''); }
+            if (event === 'text') { hideStatus(); appendText(data.text || ''); }
+            if (event === 'tool_start') { hideStatus(); upsertToolCall(data, true); }
+            if (event === 'tool_output') {
+              const node = toolCallNodes.get(data.id);
+              if (node) {
+                const result = node.querySelector('.ai-tool-call-result');
+                result.hidden = false;
+                result.textContent = (result.textContent + (data.stream === 'stderr' ? '[stderr] ' : '') + String(data.text || '')).slice(-16000);
+              }
+            }
+            if (event === 'tool_end') upsertToolCall(data, false);
+            if (event === 'task_plan') { const plan = document.querySelector('#aiTaskPlan'); if (plan) plan.innerHTML = aiTaskPlanMarkup(data.tasks); }
+            if (event === 'done') {
+              finished = true; hideStatus();
+              if (data.reply && !streamedText) appendText(data.reply);
+              if (data.expiresAt) document.querySelector('#aiChatPanel').dataset.aiExpiresAt = String(data.expiresAt);
+            }
+            if (event === 'error') throw new Error(data.error || 'AI request failed.');
+          };
+          while (true) {
+            const { value, done } = await reader.read();
+            buffer += decoder.decode(value, { stream: !done });
+            let boundary;
+            while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+              const frame = buffer.slice(0, boundary.index);
+              buffer = buffer.slice(boundary.index + boundary[0].length);
+              handle(frame);
+            }
+            if (done) break;
+          }
+          if (!finished) throw new Error('AI stream ended before completion.');
+        } finally { clearTimeout(timer); if (stop) { stop.hidden = true; stop.onclick = null; } }
         
         textarea.value = '';
         delete textarea.dataset.attachedImage;
@@ -3858,10 +4005,31 @@ document.addEventListener('submit', async (event) => {
   }
 });
 
+document.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-action="ai-fullscreen"]');
+  if (!button) return;
+  const shell = button.closest('.ai-chat-shell');
+  const expanded = shell.classList.toggle('ai-expanded');
+  if (typeof shell.showPopover === 'function') {
+    if (expanded) {
+      try { shell.setAttribute('popover', 'manual'); shell.showPopover(); }
+      catch { shell.removeAttribute('popover'); }
+    } else {
+      try { shell.hidePopover(); } catch {}
+      shell.removeAttribute('popover');
+    }
+  }
+  updateAiViewport();
+  button.setAttribute('aria-pressed', String(expanded));
+  button.textContent = expanded ? '↙' : '⛶';
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') document.querySelector('.ai-expanded [data-action="ai-fullscreen"]')?.click();
+});
 document.addEventListener('change', (event) => {
   if (event.target?.id !== 'aiProvider') return;
   const select = document.querySelector('#aiModelSelect');
-  if (select) select.innerHTML = '<option value="">Load models for this provider</option>';
+  if (select) select.value = ''; document.querySelector('#aiModelOptions')?.replaceChildren();
 });
 
 document.addEventListener('click', async (event) => {
@@ -3875,22 +4043,49 @@ document.addEventListener('click', async (event) => {
   if (!form || !select || !status) return;
   status.textContent = 'Loading available models…'; button.disabled = true;
   try {
-    const query = new URLSearchParams({ provider });
-    if (apiKey) query.set('apiKey', apiKey);
-    const data = await api(`/api/ai/models?${query}`, { timeoutMs: 20000 });
-    const selected = select.value || state.aiConfig?.model || '';
-    select.replaceChildren(...data.models.map((model) => {
-      const option = document.createElement('option'); option.value = model.id; option.textContent = model.name; return option;
+    const data = await api('/api/ai/models', { method: 'POST', body: JSON.stringify({ provider, apiKey, baseUrl: form.elements.baseUrl.value }), timeoutMs: 30000 });
+    const options = form.querySelector('#aiModelOptions');
+    options.replaceChildren(...data.models.map((model) => {
+      const option = document.createElement('option'); option.value = model.id; option.label = model.name; return option;
     }));
-    if (!data.models.some((model) => model.id === selected) && selected) {
-      const option = document.createElement('option'); option.value = selected; option.textContent = `${selected} (currently configured)`; select.prepend(option);
-    }
-    select.value = selected;
+    if (!select.value && data.models.length) select.value = data.models[0].id;
     status.textContent = data.models.length ? `Loaded ${data.models.length} models.` : 'No models were returned for this API key.';
   } catch (error) { status.textContent = error.message; }
   finally { button.disabled = false; }
 });
 
+document.addEventListener('change', async event=>{
+  if(event.target.id!=='aiThreadSelect')return;
+  const server=activeServer();if(!server)return;
+  if(document.querySelector('#aiChatForm')?.dataset.aiPending==='1'){event.target.value=selectedAiThread(server);return showToast('Stop the current request first.');}
+  aiThreadSelection.set(String(server.id),event.target.value);const textarea=document.querySelector('#aiChatForm textarea');if(textarea){textarea.value='';delete textarea.dataset.attachedImage;delete textarea.dataset.attachedImageName;}
+  await renderAiChat({force:true}).catch(error=>showToast(error.message));
+});
+document.addEventListener('click',async event=>{
+  const btn=event.target.closest('[data-action^="ai-thread-"]');if(!btn)return;
+  const server=activeServer();if(!server)return;
+  if(document.querySelector('#aiChatForm')?.dataset.aiPending==='1')return showToast('Stop the current request first.');
+  const action=btn.dataset.action,id=selectedAiThread(server);
+  try{
+    if(action==='ai-thread-new'){
+      const title=prompt('Conversation title','New conversation');if(!title?.trim())return;
+      const result=await api('/api/ai/threads',{method:'POST',body:JSON.stringify({serverId:server.id,title:title.trim()})});aiThreadSelection.set(String(server.id),result.id);
+    }else if(action==='ai-thread-rename'&&id){
+      const title=prompt('Rename conversation',document.querySelector('#aiThreadSelect')?.selectedOptions[0]?.textContent||'');if(!title?.trim())return;
+      await api(`/api/ai/threads/${encodeURIComponent(id)}`,{method:'PUT',body:JSON.stringify({serverId:server.id,title:title.trim()})});
+    }else if(action==='ai-thread-delete'&&id){
+      if(!confirm('Delete this saved conversation?'))return;
+      await api(`/api/ai/threads/${encodeURIComponent(id)}?serverId=${encodeURIComponent(server.id)}`,{method:'DELETE'});aiThreadSelection.delete(String(server.id));
+    }
+    await renderAiChat({force:true});
+  }catch(error){showToast(error.message);}
+});
+document.addEventListener('click', async event => {
+  if (!event.target.closest('[data-action="ai-clear-history"]')) return;
+  const server=activeServer(); if (!server || !confirm('Delete this server’s saved and current chat?')) return;
+  try { await api(aiHistoryUrl(server), {method:'DELETE'}); await renderAiChat({force:true}); }
+  catch (error) { showToast(error.message); }
+});
 document.addEventListener('click', async (event) => {
   if (!event.target.closest('[data-action="ai-lock"]')) return;
   try { await api('/api/ai/lock', { method: 'POST', body: '{}' }); await renderAiChat({ force: true }); }
@@ -5421,8 +5616,27 @@ elements.commandForm.addEventListener('submit', async (event) => {
   }
 });
 
+document.querySelector('#consoleFilter')?.addEventListener('input', () => {
+  elements.consoleBox.dataset.rendered = '';
+  renderConsoleLines(state.consoleLineCache[state.activeServerId] || [], activeServer());
+});
+document.querySelector('#consolePause')?.addEventListener('click', event => {
+  consolePause = !consolePause;
+  event.currentTarget.setAttribute('aria-pressed', String(consolePause));
+  event.currentTarget.textContent = consolePause ? 'Resume scroll' : 'Pause scroll';
+  if (!consolePause) { consoleStickToBottom = true; elements.consoleBox.scrollTop = elements.consoleBox.scrollHeight; drawConsoleWindow(); }
+});
+document.querySelector('#consoleCopy')?.addEventListener('click', async () => {
+  try {
+    const query = consoleQuery();
+    const lines = (state.consoleLineCache[state.activeServerId] || []).filter(line => !query || String(line).toLowerCase().includes(query));
+    await navigator.clipboard.writeText(lines.join('\n'));
+    showToast('Copied recent console logs.');
+  } catch { showToast('Clipboard unavailable. Select and copy the logs manually.'); }
+});
 elements.consoleBox.addEventListener('scroll', () => {
   consoleStickToBottom = elements.consoleBox.scrollTop + elements.consoleBox.clientHeight >= elements.consoleBox.scrollHeight - 24;
+  drawConsoleWindow();
 });
 
 if (elements.themeSelect) {

@@ -4182,3 +4182,58 @@ button:disabled {
     scroll-behavior: auto !important;
   }
 }
+
+/* Live agent workspace: full-height mobile composer and bounded rendering. */
+.ai-header-actions,.ai-send-actions { display:flex; align-items:center; justify-content:flex-end; gap:.45rem; }
+.ai-expanded { position:fixed; inset:0; z-index:10000; height:100dvh; width:100%; padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left)); background:var(--panel); overflow:hidden; }
+.ai-expanded .ai-messages { max-height:none; min-height:0; flex:1; }
+.ai-expanded .ai-composer { flex-shrink:0; }
+.ai-expanded .ai-bubble { min-width:0; overflow-wrap:anywhere; }
+.ai-tool-call-result,.ai-tool-call-args { max-height:220px; overflow:auto; }
+.ai-thinking-content { max-height:300px; overflow:auto; }
+.ai-chat-shell [hidden] { display:none !important; }
+[data-file-row] { content-visibility:auto; contain-intrinsic-size:auto 54px; transition:background-color .15s ease, border-color .15s ease, opacity .15s ease; }
+@media(max-width:700px) { .ai-expanded .ai-notice { font-size:.72rem; } .ai-expanded .ai-chat-header h2 { font-size:1.15rem; } .ai-expanded .ai-composer textarea { font-size:16px; } .ai-send-actions > button { min-height:44px; } }
+@media(prefers-reduced-motion:reduce) { [data-file-row] { transition:none; } }
+
+/* Accessible collapsible AI activity cards. */
+.ai-tool-call > summary { cursor: pointer; list-style: none; min-height: 40px; }
+.ai-tool-call > summary::-webkit-details-marker { display: none; }
+.ai-tool-call > summary::before { content: "▸"; color: var(--muted); }
+.ai-tool-call[open] > summary::before { content: "▾"; }
+.ai-tool-call-name { min-width: 0; overflow-wrap: anywhere; }
+.ai-tool-call-status { flex-shrink: 0; }
+@media (prefers-reduced-motion: reduce) { .ai-tool-call, .ai-thinking-dots span { animation: none; } }
+
+.ai-task-plan { border: 1px solid var(--line); border-radius: 10px; padding: .65rem; margin-block: .4rem; max-height: 24dvh; overflow: auto; }
+.ai-task-plan summary { cursor: pointer; font-weight: 600; }
+.ai-task-plan ul { padding-inline-start: 1.1rem; margin-block: .5rem 0; }
+.ai-task-plan li { padding: .25rem 0; overflow-wrap: anywhere; }
+.ai-task-plan li small { color: var(--muted); display: block; }
+
+.console-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .5rem; }
+.console-toolbar input { flex: 1 1 180px; min-width: 0; }
+.console-toolbar button { min-height: 40px; }
+.console-log-row { content-visibility: auto; contain-intrinsic-size: auto 1.65em; overflow-wrap: anywhere; }
+.console-log-row[data-level="error"] { color: #ff9b9b; }
+.console-log-row[data-level="warn"] { color: #ffd57d; }
+.console-log-row[data-level="info"] { color: #a9e5c3; }
+@media(max-width: 700px) { .console-toolbar button { min-height: 44px; } .command-row input { min-width: 0; font-size: 16px; } }
+
+.ai-expanded { height: var(--ai-viewport-height, 100dvh); top: var(--ai-viewport-top, 0px); margin: 0; border: 0; max-height: none; max-width: none; }
+.ai-expanded:popover-open { display: flex; }
+.ai-expanded .ai-header-actions { flex-wrap: wrap; }
+.ai-expanded .ai-notice { flex-shrink: 0; }
+.ai-expanded #aiTaskPlan { flex-shrink: 0; }
+.ai-expanded .ai-chat-header { flex-shrink: 0; }
+
+/* Fixed-height viewport window. Full text remains available through Copy logs. */
+.console-virtual-list .console-log-row { height: 24px; line-height: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; content-visibility: visible; contain-intrinsic-size: none; }
+.console-box:has(.console-virtual-list) { padding: 0; overflow-anchor: none; }
+.console-virtual-list .console-log-row { padding-inline: .75rem; }
+
+.ai-thread-toolbar { display:flex; flex-wrap:wrap; align-items:end; gap:.4rem; flex-shrink:0; }
+.ai-thread-toolbar label { min-width:0; flex:1 1 160px; }
+.ai-thread-toolbar select { width:100%; max-width:100%; }
+.ai-thread-toolbar button { min-height:40px; }
+@media(max-width:700px) { .ai-thread-toolbar button { min-height:44px; } .ai-thread-toolbar select { font-size:16px; } }

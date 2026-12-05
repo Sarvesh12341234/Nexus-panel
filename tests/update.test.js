@@ -68,6 +68,7 @@ try {
     env: {
       ...process.env,
       PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter),
+      NEXUSPANEL_SERVICE_NAME: `nexuspanel-fixture-${process.pid}-${path.basename(root)}`,
       NEXUSPANEL_DIR: install,
       NEXUSPANEL_UPDATE_TAG: 'v1.0.4',
       NEXUSPANEL_UPDATE_BACKUP_DIR: path.join(install, 'update', 'backups'),
@@ -107,6 +108,7 @@ try {
     env: {
       ...process.env,
       PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter),
+      NEXUSPANEL_SERVICE_NAME: `nexuspanel-fixture-${process.pid}-${path.basename(root)}`,
       NEXUSPANEL_DIR: gitInstall,
       NEXUSPANEL_UPDATE_TAG: 'v1.0.4',
       NEXUSPANEL_UPDATE_BACKUP_DIR: path.join(gitInstall, 'update', 'backups'),
