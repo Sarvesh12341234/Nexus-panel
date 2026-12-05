@@ -678,6 +678,67 @@ for (const [name, definition] of Object.entries(repairAgentEpisodeColumns)) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Indexes
+// ---------------------------------------------------------------------------
+// Every lookup below was a full table scan: SQLite only auto-indexes PRIMARY
+// KEY / UNIQUE columns, so `WHERE server_id = ?` on plugins, timeline rows,
+// logs and the presence sweep walked the whole table on each polled request.
+// That was the dominant source of panel lag once a few thousand rows existed.
+// `IF NOT EXISTS` keeps this migration idempotent across existing databases.
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+  CREATE INDEX IF NOT EXISTS idx_servers_owner ON servers(owner_user_id);
+  CREATE INDEX IF NOT EXISTS idx_servers_auto_start ON servers(auto_start);
+  CREATE INDEX IF NOT EXISTS idx_servers_install ON servers(install_status);
+
+  CREATE INDEX IF NOT EXISTS idx_plugins_server ON plugins(server_id);
+
+  CREATE INDEX IF NOT EXISTS idx_login_events_created ON login_events(created_at);
+  CREATE INDEX IF NOT EXISTS idx_login_events_user ON login_events(user_id);
+
+  CREATE INDEX IF NOT EXISTS idx_fixed_logs_server_created ON fixed_logs(server_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_fixed_logs_created ON fixed_logs(created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_timeline_server_created ON server_timeline_events(server_id, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_presence_server ON panel_presence(server_id);
+  CREATE INDEX IF NOT EXISTS idx_presence_updated ON panel_presence(updated_at);
+  DELETE FROM panel_presence
+    WHERE server_id IS NULL
+      AND rowid NOT IN (
+        SELECT MAX(rowid) FROM panel_presence WHERE server_id IS NULL GROUP BY user_id, view
+      );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_presence_global_user_view
+    ON panel_presence(user_id, view) WHERE server_id IS NULL;
+
+  CREATE INDEX IF NOT EXISTS idx_share_requests_source ON backup_share_requests(source_server_id);
+  CREATE INDEX IF NOT EXISTS idx_share_requests_target ON backup_share_requests(target_server_id);
+  CREATE INDEX IF NOT EXISTS idx_public_links_server ON backup_public_links(server_id);
+  CREATE INDEX IF NOT EXISTS idx_public_links_expires ON backup_public_links(expires_at);
+
+  CREATE INDEX IF NOT EXISTS idx_throttle_updated ON auth_throttle(updated_at);
+
+  CREATE INDEX IF NOT EXISTS idx_repair_obs_server ON repair_command_observations(server_id);
+  CREATE INDEX IF NOT EXISTS idx_repair_obs_observed ON repair_command_observations(observed_at);
+  CREATE INDEX IF NOT EXISTS idx_repair_playbooks_learned ON repair_playbooks(last_learned_at);
+  CREATE INDEX IF NOT EXISTS idx_repair_episodes_server ON repair_agent_episodes(server_id, signature, created_at);
+  CREATE INDEX IF NOT EXISTS idx_repair_episodes_status ON repair_agent_episodes(status);
+  CREATE INDEX IF NOT EXISTS idx_repair_plans_episode ON repair_agent_plans(episode_id);
+  CREATE INDEX IF NOT EXISTS idx_repair_plans_server ON repair_agent_plans(server_id);
+  CREATE INDEX IF NOT EXISTS idx_repair_queue_status ON repair_agent_command_queue(status, server_id);
+  CREATE INDEX IF NOT EXISTS idx_repair_audit_server ON repair_agent_terminal_audit(server_id);
+
+  CREATE INDEX IF NOT EXISTS idx_allocations_server ON network_allocations(server_id);
+  CREATE INDEX IF NOT EXISTS idx_db_connections_server ON database_connections(server_id);
+
+  CREATE INDEX IF NOT EXISTS idx_tebex_commands_server ON tebex_commands(server_id);
+  CREATE INDEX IF NOT EXISTS idx_tebex_commands_package ON tebex_commands(package_id);
+  CREATE INDEX IF NOT EXISTS idx_tebex_payments_server ON tebex_payments(server_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_tebex_payments_status ON tebex_payments(status);
+`);
+
 function verifyDatabase() {
   const quick = db.prepare('PRAGMA quick_check').get();
   const foreignKeys = db.prepare('PRAGMA foreign_key_check').all();

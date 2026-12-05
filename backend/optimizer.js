@@ -3,6 +3,10 @@ const os = require('node:os');
 const { execFileSync } = require('node:child_process');
 const { hostCpuCount } = require('./system_info');
 
+// Memoized optimizer snapshot, see optimizerStatus().
+const STATUS_TTL_MS = 30 * 1000;
+let statusCache = null;
+
 const SYSCTL_TWEAKS = [
   ['net.core.rmem_max', '134217728', 'UDP receive ceiling for Bedrock traffic bursts'],
   ['net.core.wmem_max', '134217728', 'UDP send ceiling for tunnel and proxy bursts'],
@@ -197,6 +201,16 @@ function tweakRows() {
 }
 
 function optimizerStatus() {
+  // /api/overview is polled by every open panel and includes this payload, and
+  // computing it reads ~12 /proc/sys files plus the DMI ids. None of that
+  // changes between polls, so memoize it briefly.
+  if (statusCache && Date.now() - statusCache.at < STATUS_TTL_MS) return statusCache.value;
+  const value = computeOptimizerStatus();
+  statusCache = { at: Date.now(), value };
+  return value;
+}
+
+function computeOptimizerStatus() {
   const platform = process.platform;
   const supported = isLinux();
   const vps = detectVps();
@@ -251,6 +265,7 @@ function planCommands() {
 }
 
 function applyTweaks() {
+  statusCache = null;
   if (!isLinux()) {
     return { applied: false, error: 'Windows optimization is disabled.' };
   }

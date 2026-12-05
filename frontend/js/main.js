@@ -1478,7 +1478,9 @@ function can(capability, legacyLevel = 0) {
 
 function canView(view) {
   if (!state.user || !Object.hasOwn(viewAccess, view)) return false;
-  if (view === 'ai') return state.user.role === 'owner' && Boolean(state.settings?.aiChatEnabled);
+  // Keep the owner-only AI entry discoverable while disabled. Hiding it made
+  // the feature appear missing; the AI view itself now explains how to enable it.
+  if (view === 'ai') return state.user.role === 'owner';
   if (view === 'templates' && state.settings?.edition !== 'host') return false;
   const access = viewAccess[view];
   if (!access.keys.length) return true;
@@ -1589,8 +1591,12 @@ async function renderUploadSessions() {
   // global layout rescan here would only cost main-thread time.
 }
 
+// Constructing an Intl.Collator costs ~1 ms; the file list sorts on every
+// render, so build it once instead of per call.
+const fileNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 function sortFileEntries(entries = []) {
-  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const collator = fileNameCollator;
   const [field, order] = String(fileSortMode).split('-');
   const factor = order === 'desc' ? -1 : 1;
   return [...entries].sort((left, right) => {
@@ -3384,15 +3390,52 @@ async function renderAiChat({ force = false } = {}) {
   if (!force && previous && panel.dataset.aiServer === String(server?.id) && Number(panel.dataset.aiExpiresAt) > Date.now() && (document.activeElement === previous || previous.form.dataset.aiPending === '1')) return;
   const draft = previous && panel.dataset.aiServer === String(server?.id) ? { text: previous.value, image: previous.dataset.attachedImage, name: previous.dataset.attachedImageName } : null;
   const serial = ++aiRenderSerial;
-  const config = await api('/api/ai/settings');
-  if (serial !== aiRenderSerial || state.activeView !== 'ai') return;
-  state.aiConfig = config;
-  if (!config.expiresAt || config.expiresAt <= Date.now()) {
-    panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">Private session</p><h2>Unlock AI chat</h2></div></div><div class="ai-chat-body"><p class="muted">${config.passwordConfigured ? 'Enter your AI password.' : 'Choose an AI password for future sessions.'} The session and history expire after 10 minutes of inactivity.</p><form id="aiUnlockForm" class="ai-unlock-form"><label>AI password <input name="password" type="password" minlength="12" maxlength="200" autocomplete="current-password" required placeholder="AI password"></label><button type="submit">${config.passwordConfigured ? 'Unlock' : 'Set password and unlock'}</button></form></div></div>`;
+  panel.setAttribute('aria-busy', 'true');
+  if (!previous) panel.innerHTML = '<p class="muted" role="status">Loading AI chat…</p>';
+  let config;
+  try {
+    config = await api('/api/ai/settings');
+  } catch (error) {
+    if (serial !== aiRenderSerial || state.activeView !== 'ai') return;
+    panel.innerHTML = `<div class="empty-state" role="alert"><strong>AI chat could not load.</strong><p>${escapeHtml(error.message)}</p><button class="secondary" type="button" data-view="ai">Try again</button></div>`;
+    panel.removeAttribute('aria-busy');
     return;
   }
-  if (!server) { panel.innerHTML = '<p class="empty-state">Create or select a server to use AI chat.</p>'; return; }
-  const history = await api(`/api/ai/history?serverId=${encodeURIComponent(server.id)}`);
+  if (serial !== aiRenderSerial || state.activeView !== 'ai') return;
+  state.aiConfig = config;
+  if (!config.enabled) {
+    panel.innerHTML = '<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">Owner feature</p><h2>AI chat is disabled</h2></div></div><div class="ai-chat-body"><p class="muted">Enable AI chat and configure a provider in Settings. Your provider API key is stored encrypted by the panel.</p><button class="secondary" type="button" data-view="settings">Open Settings</button></div></div>';
+    panel.removeAttribute('aria-busy');
+    return;
+  }
+  if (!config.keyConfigured || !config.model) {
+    panel.innerHTML = '<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">Configuration required</p><h2>Finish AI chat setup</h2></div></div><div class="ai-chat-body"><p class="muted">Choose a model and save a provider API key in Settings before unlocking AI chat.</p><button class="secondary" type="button" data-view="settings">Open Settings</button></div></div>';
+    panel.removeAttribute('aria-busy');
+    return;
+  }
+  if (!config.expiresAt || config.expiresAt <= Date.now()) {
+    panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">Private session</p><h2>Unlock AI chat</h2></div></div><div class="ai-chat-body"><p class="muted">${config.passwordConfigured ? 'Enter your AI password.' : 'Choose an AI password for future sessions.'} The session and history expire after 10 minutes of inactivity.</p><form id="aiUnlockForm" class="ai-unlock-form"><label>AI password <input name="password" type="password" minlength="12" maxlength="200" autocomplete="current-password" required placeholder="AI password"></label><button type="submit">${config.passwordConfigured ? 'Unlock' : 'Set password and unlock'}</button></form></div></div>`;
+    panel.removeAttribute('aria-busy');
+    return;
+  }
+  if (!server) {
+    panel.innerHTML = '<div class="ai-chat-shell"><p class="empty-state">Create or select a server to use AI chat.</p><button class="secondary" type="button" data-view="servers">Open Servers</button></div>';
+    panel.removeAttribute('aria-busy');
+    return;
+  }
+  let history;
+  try {
+    history = await api(`/api/ai/history?serverId=${encodeURIComponent(server.id)}`);
+  } catch (error) {
+    if (serial !== aiRenderSerial || state.activeView !== 'ai') return;
+    if (error.status === 401) {
+      panel.dataset.aiExpiresAt = '0';
+      return renderAiChat({ force: true });
+    }
+    panel.innerHTML = `<div class="empty-state" role="alert"><strong>AI conversation could not load.</strong><p>${escapeHtml(error.message)}</p><button class="secondary" type="button" data-view="ai">Try again</button></div>`;
+    panel.removeAttribute('aria-busy');
+    return;
+  }
   if (serial !== aiRenderSerial || state.activeView !== 'ai' || activeServer()?.id !== server.id) return;
   const bubbles = history.messages.length ? history.messages.map((entry) => {
     const isUser = entry.role === 'user';
@@ -3419,6 +3462,7 @@ async function renderAiChat({ force = false } = {}) {
     return `<div class="ai-row ${isUser ? 'is-user' : 'is-assistant'}"><span class="ai-avatar">${isUser ? 'You' : 'AI'}</span><div class="ai-bubble">${thinkingHtml}<div class="ai-bubble-text">${escapeHtml(content)}</div>${pluginSummary}${images}${steps}</div></div>`;
   }).join('') : '<div class="ai-empty"><p class="empty-state">Ask about this server or request a repair.</p></div>';
   panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</p><h2>AI chat</h2><p class="muted">${escapeHtml(server.name)} · expires ${escapeHtml(new Date(history.expiresAt).toLocaleTimeString())}</p></div><button type="button" class="secondary" data-action="ai-lock">Lock and clear</button></div><p class="ai-notice muted">${config.fullAccess ? "Full access is enabled: the assistant can run shell commands with panel service privileges across the host." : "The assistant can read server files and logs, edit text files while stopped, send server console commands, and run limited diagnostics."} Content used in the chat is sent to your provider.</p><div class="ai-messages" id="aiMessages">${bubbles}</div><form id="aiChatForm" class="ai-composer"><div class="ai-compose-toolbar"><button type="button" class="ai-attach" data-action="ai-attach-image" aria-label="Attach image">📷</button><span class="ai-model-badge">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</span></div><textarea name="message" rows="1" maxlength="12000" required placeholder="Message AI… (Enter to send, Shift+Enter for a new line)"></textarea><button type="submit" aria-label="Send message">Send</button></form></div>`;
+  panel.removeAttribute('aria-busy');
   const messages = panel.querySelector('#aiMessages'); if (messages) messages.scrollTop = messages.scrollHeight;
   panel.dataset.aiServer = String(server.id);
   panel.dataset.aiExpiresAt = String(history.expiresAt);

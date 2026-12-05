@@ -81,6 +81,10 @@ const dataRoot = path.join(__dirname, '..', 'data');
 const healthPath = path.join(dataRoot, 'panel_health.json');
 const editionPath = path.join(dataRoot, 'edition');
 const setupTokenPath = path.join(dataRoot, 'setup_token');
+// Used for every alphabetical file/search sort. localeCompare re-resolves the
+// ICU collator on each call, which is measurable on folders with thousands of
+// entries; a single Collator instance is ~10x faster.
+const fileSortCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 const wakeWatchers = new Map();
 const wakeStarting = new Set();
 const tunnelProcesses = new Map();
@@ -1684,10 +1688,13 @@ async function assertFileDestinationFree(sourceAbsolute, destinationAbsolute, la
 
 async function scanServerSize(root) {
   const queue = [root];
+  let queueIndex = 0;
   let bytes = 0;
   let visited = 0;
-  while (queue.length && visited < 200000) {
-    const directory = queue.shift();
+  while (queueIndex < queue.length && visited < 200000) {
+    // Avoid Array.shift(): it reindexes the entire remaining queue and turns a
+    // broad server tree into quadratic work.
+    const directory = queue[queueIndex++];
     const entries = await fs.promises.readdir(directory, { withFileTypes: true }).catch(() => []);
     visited += entries.length;
     const files = [];
@@ -1696,8 +1703,15 @@ async function scanServerSize(root) {
       if (entry.isDirectory()) queue.push(absolute);
       else if (entry.isFile()) files.push(absolute);
     }
-    const sizes = await Promise.all(files.map((file) => fs.promises.stat(file).then((stats) => stats.size).catch(() => 0)));
-    bytes += sizes.reduce((total, size) => total + size, 0);
+    // Keep metadata requests bounded. A single world folder can contain tens of
+    // thousands of region files; Promise.all(files) overwhelmed libuv and could
+    // starve upload, preview, and console work queued behind these stats.
+    const batchSize = 48;
+    for (let offset = 0; offset < files.length; offset += batchSize) {
+      const batch = files.slice(offset, offset + batchSize);
+      const sizes = await Promise.all(batch.map((file) => fs.promises.stat(file).then((stats) => stats.size).catch(() => 0)));
+      bytes += sizes.reduce((total, size) => total + size, 0);
+    }
   }
   return bytes;
 }
@@ -1714,6 +1728,12 @@ function cachedServerSizeBytes(server) {
     cached.promise = scanServerSize(root)
       .then((bytes) => {
         cached.bytes = bytes;
+        cached.scannedAt = Date.now();
+      })
+      // A rejected size scan used to become an unhandled rejection, which Node
+      // turns into a process exit by default. Also back off failed scans so a
+      // persistent permission error does not retry on every /api/live poll.
+      .catch(() => {
         cached.scannedAt = Date.now();
       })
       .finally(() => {
@@ -1769,6 +1789,11 @@ function fileDescriptor(relative, size = 0) {
 }
 
 function validPreviewSignature(kind, header) {
+  // Text has no magic number; it is served as text/plain with nosniff, so the
+  // signature gate does not apply. Returning false here made every .properties,
+  // .yml and .log preview answer 415 even though fileDescriptor() marks them
+  // previewable.
+  if (kind === 'text') return true;
   if (kind === 'pdf') return header.subarray(0, 5).toString('ascii') === '%PDF-';
   if (kind === 'image') return header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
     || header.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))
@@ -1789,8 +1814,9 @@ async function firstProtectedServerTreeEntry(root, relative = '') {
   const stats = await fs.promises.lstat(start).catch(() => null);
   if (!stats?.isDirectory()) return '';
   const queue = [cleaned];
-  while (queue.length) {
-    const current = queue.shift();
+  let queueIndex = 0;
+  while (queueIndex < queue.length) {
+    const current = queue[queueIndex++];
     const absolute = assertInside(root, path.join(root, current));
     const entries = await fs.promises.readdir(absolute, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
@@ -2593,9 +2619,10 @@ function groupedBackups(backups) {
 async function advancedRepairContext(server, software, root) {
   const files = [];
   const queue = [{ absolute: root, relative: '' }];
+  let queueIndex = 0;
   let scanned = 0;
-  while (queue.length && scanned < 500 && files.length < 180) {
-    const directory = queue.shift();
+  while (queueIndex < queue.length && scanned < 500 && files.length < 180) {
+    const directory = queue[queueIndex++];
     const entries = await fs.promises.readdir(directory.absolute, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       scanned += 1;
@@ -3227,9 +3254,10 @@ async function quarantineIncompatibleBedrockPacks(server, root, logs) {
   const actions = [];
   const warnings = [];
   const queue = [root];
+  let queueIndex = 0;
   let scanned = 0;
-  while (queue.length && scanned < 2500 && actions.length < 20) {
-    const directory = queue.shift();
+  while (queueIndex < queue.length && scanned < 2500 && actions.length < 20) {
+    const directory = queue[queueIndex++];
     const entries = await fs.promises.readdir(directory, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       scanned += 1;
@@ -3266,10 +3294,11 @@ async function cleanupStaleTransferFiles(server, root) {
     SELECT relative_path FROM upload_sessions WHERE server_id = ? AND status != 'complete'
   `).all(server.id).map((row) => path.resolve(root, `${row.relative_path}.uploading`)));
   const queue = [root];
+  let queueIndex = 0;
   const staleTransfers = [];
   let scanned = 0;
-  while (queue.length && scanned < 10000) {
-    const directory = queue.shift();
+  while (queueIndex < queue.length && scanned < 10000) {
+    const directory = queue[queueIndex++];
     const entries = await fs.promises.readdir(directory, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       scanned += 1;
@@ -3598,8 +3627,9 @@ function findBedrockWorldRoot(root) {
 
 function findConvertedWorldRoot(output) {
   const queue = [output];
-  while (queue.length) {
-    const current = queue.shift();
+  let queueIndex = 0;
+  while (queueIndex < queue.length) {
+    const current = queue[queueIndex++];
     if (fs.existsSync(path.join(current, 'level.dat')) || fs.existsSync(path.join(current, 'db'))) return current;
     let entries = [];
     try {
@@ -6683,28 +6713,55 @@ app.post('/api/presence', requireAuth, (req, res) => {
     y: clampNumber(req.body.y, 0, 100000, 0),
     label: String(req.body.label || '').slice(0, 80),
   };
-  db.prepare(`
-    INSERT INTO panel_presence (user_id, server_id, view, cursor_json, updated_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(user_id, server_id, view) DO UPDATE SET cursor_json = excluded.cursor_json, updated_at = excluded.updated_at
-  `).run(req.user.id, serverId, view, JSON.stringify(cursor), Date.now());
+  if (serverId === null) {
+    // SQLite treats NULLs as distinct in a PRIMARY KEY, so ON CONFLICT can never
+    // match a (user, NULL, view) row: the plain upsert below appended a new row
+    // on every poll, unbounded, for dashboard-level presence. Replace it instead.
+    db.prepare(`
+      INSERT INTO panel_presence (user_id, server_id, view, cursor_json, updated_at)
+      VALUES (?, NULL, ?, ?, ?)
+      ON CONFLICT(user_id, view) WHERE server_id IS NULL
+      DO UPDATE SET cursor_json = excluded.cursor_json, updated_at = excluded.updated_at
+    `).run(req.user.id, view, JSON.stringify(cursor), Date.now());
+  } else {
+    db.prepare(`
+      INSERT INTO panel_presence (user_id, server_id, view, cursor_json, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, server_id, view) DO UPDATE SET cursor_json = excluded.cursor_json, updated_at = excluded.updated_at
+    `).run(req.user.id, serverId, view, JSON.stringify(cursor), Date.now());
+  }
   res.json({ ok: true });
 });
 
+// Purging stale presence on every read turned a polled GET into a write, so
+// several open panels serialized on the write lock. Sweep at most once a minute.
+let presencePurgedAt = 0;
+function purgeStalePresence(now) {
+  if (now - presencePurgedAt < 60 * 1000) return;
+  presencePurgedAt = now;
+  db.prepare('DELETE FROM panel_presence WHERE updated_at < ?').run(now - 45 * 1000);
+}
+
 app.get('/api/presence', requireAuth, (req, res) => {
   const now = Date.now();
-  db.prepare('DELETE FROM panel_presence WHERE updated_at < ?').run(now - 45 * 1000);
+  purgeStalePresence(now);
   const serverId = req.query.serverId ? Number(req.query.serverId) : null;
   if (serverId) getServerOr404(serverId, req.user);
+  // Without an explicit server the old query returned presence for every
+  // server on the host, including ones the caller cannot open.
   const rows = db.prepare(`
     SELECT presence.user_id, presence.server_id, presence.view, presence.cursor_json, presence.updated_at,
            user.name, user.email
     FROM panel_presence presence
     JOIN users user ON user.id = presence.user_id
-    WHERE (? IS NULL OR presence.server_id = ?)
+    WHERE ${serverId
+      ? 'presence.server_id = ?'
+      : req.user.role === 'owner'
+        ? '(presence.server_id IS NULL OR presence.server_id IN (SELECT id FROM servers))'
+        : '(presence.server_id IS NULL OR presence.server_id IN (SELECT id FROM servers WHERE owner_user_id IS NULL OR owner_user_id = ?))'}
     ORDER BY presence.updated_at DESC
     LIMIT 30
-  `).all(serverId, serverId);
+  `).all(...(serverId ? [serverId] : req.user.role === 'owner' ? [] : [req.user.id]));
   res.json({
     users: rows.map((row) => ({
       userId: row.user_id,
@@ -7361,7 +7418,7 @@ app.get('/api/servers/:id/files', requirePermission(capabilities.FILES_MANAGE, p
     return res.json({
       path: target.relative,
       type: 'directory',
-      entries: payloadEntries.sort((a, b) => a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'directory' ? -1 : 1),
+      entries: payloadEntries.sort((a, b) => a.type === b.type ? fileSortCollator.compare(a.name, b.name) : a.type === 'directory' ? -1 : 1),
     });
   }
 
@@ -7409,9 +7466,10 @@ app.get('/api/servers/:id/files/search', requirePermission(capabilities.FILES_MA
   let skippedFiles = 0;
   let truncated = false;
 
-  while (queue.length && results.length < maxResults && visited < maxVisited) {
+  let queueIndex = 0;
+  while (queueIndex < queue.length && results.length < maxResults && visited < maxVisited) {
     if (res.destroyed) return;
-    const directory = queue.shift();
+    const directory = queue[queueIndex++];
     if (directory.depth > maxDepth) {
       truncated = true;
       continue;
@@ -7523,8 +7581,8 @@ app.get('/api/servers/:id/files/search', requirePermission(capabilities.FILES_MA
     }
   }
 
-  if (queue.length || visited >= maxVisited || results.length >= maxResults) truncated = true;
-  results.sort((left, right) => left.path.localeCompare(right.path));
+  if (queueIndex < queue.length || visited >= maxVisited || results.length >= maxResults) truncated = true;
+  results.sort((left, right) => fileSortCollator.compare(left.path, right.path));
   res.json({
     query,
     mode,
@@ -8253,8 +8311,10 @@ async function runLiveAgentSweep() {
       }
     }
     for (const filePath of watchFiles) {
-      const stats = fs.statSync(filePath);
-      if (Date.now() - stats.mtimeMs < 3 * 60 * 1000) {
+      // The file can disappear between listing and stat; that must not abort the
+      // whole maintenance sweep.
+      const stats = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (stats && Date.now() - stats.mtimeMs < 3 * 60 * 1000) {
         logFixed({
           serverId: server.id,
           category: 'live-agent',
@@ -8269,7 +8329,12 @@ async function runLiveAgentSweep() {
 }
 
 function startSchedulers() {
-  setInterval(runAutoBackups, 30 * 1000).unref();
+  // runAutoBackups is async: passing it to setInterval directly meant a rejected
+  // promise (a locked SQLite row, a vanished server folder) became an unhandled
+  // rejection, which terminates the process by default.
+  setInterval(() => runAutoBackups().catch((error) => {
+    console.error(`[NexusPanel] Auto backup sweep failed: ${error.message}`);
+  }), 30 * 1000).unref();
   setInterval(() => runAdaptiveMaintenance().catch(() => {}), 2 * 60 * 1000).unref();
   setInterval(() => runHealthCheck(false).catch(() => {}), 24 * 60 * 60 * 1000).unref();
   // Reap exited tunnel children so the map never grows unbounded.
