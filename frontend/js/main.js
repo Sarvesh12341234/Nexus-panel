@@ -3379,6 +3379,7 @@ function getToolIcon(toolName) {
     'terminal': '💻',
     'panel_events': '📜',
     'full_terminal': '🖥️',
+    'apply_file_edit': '✏️', 'preview_file_edit': '🔎', 'compare_files': '📑', 'read_multiple_files': '📚', 'workspace_tree': '📁', 'glob_files': '🔍', 'create_text_file': '📄', 'copy_text_file': '📋', 'validate_config_file': '✓', 'find_code_symbols': '⌘',
   };
   return icons[toolName] || '🔧';
 }
@@ -3413,6 +3414,8 @@ function applyFileManagerLayout() {
 
 let aiRenderSerial = 0;
 let aiExpiryTimer = 0;
+let aiMobileMinimized = false;
+let aiRetryDraft = null;
 const aiThreadSelection = new Map();
 function selectedAiThread(server) { return aiThreadSelection.get(String(server?.id)) || ''; }
 function aiHistoryUrl(server) { const params=new URLSearchParams({serverId:String(server.id)});const thread=selectedAiThread(server);if(thread)params.set('threadId',thread);return `/api/ai/history?${params}`; }
@@ -3429,6 +3432,27 @@ function updateAiViewport() {
 window.visualViewport?.addEventListener('resize', updateAiViewport);
 window.visualViewport?.addEventListener('scroll', updateAiViewport);
 
+// Render only escaped plain text and fenced code; provider output cannot create HTML.
+function aiWorkspaceDiffMarkup(result) {
+  let data;try{data=typeof result==='string'?JSON.parse(result):result;}catch{return '';}
+  if(data?.format!=='changed-region'||typeof data.diff!=='string')return '';
+  const lines=data.diff.slice(0,10000).split('\n').filter(Boolean);
+  return `<div class="ai-workspace-diff"><div class="ai-workspace-diff-label">${data.verified===true?'Verified edit':'Change preview'} · ${escapeHtml(String(data.path||''))} · +${Number(data.addedLines)||0} / −${Number(data.removedLines)||0}${data.truncated?' · excerpt':''}</div><pre>${lines.map(line=>`<span class="${line.startsWith('+')?'diff-added':line.startsWith('-')?'diff-removed':''}">${escapeHtml(line)}</span>`).join('')}</pre></div>`;
+}
+function aiReplyMarkup(value) {
+  const input=String(value??'');
+  const sections=input.split(/^```([^\n`]{0,32})\r?\n([\s\S]*?)^```[ \t]*(?:\r?\n|$)/gm);
+  return sections.map((part,i)=>i%3===0?escapeHtml(part):i%3===1?'':`<div class="ai-code-card"><div class="ai-code-header"><span>${escapeHtml(sections[i-1].trim()||'Code')}</span><button type="button" class="secondary" data-ai-copy="code">Copy</button></div><pre><code>${escapeHtml(part)}</code></pre></div>`).join('');
+}
+document.addEventListener('click',async(event)=>{
+  const button=event.target.closest('[data-ai-copy],[data-ai-jump],[data-ai-resume-checkpoint]');if(!button)return;
+  const shell=button.closest('.ai-chat-shell');if(!shell)return;
+  if(button.hasAttribute('data-ai-resume-checkpoint')){const form=shell.querySelector('#aiChatForm'),input=form?.elements.message;if(!input||form.dataset.aiPending==='1')return;input.value='Continue from the last saved checkpoint. Verify actual server state and previous actions before resuming. Do not repeat successful changes.';input.dispatchEvent(new Event('input'));input.focus();return;}
+  if(button.hasAttribute('data-ai-jump')){const box=shell.querySelector('#aiMessages');if(box)box.scrollTop=box.scrollHeight;return;}
+  const target=button.dataset.aiCopy==='code'?button.closest('.ai-code-card')?.querySelector('code'):button.closest('.ai-tool-call')?.querySelector('.ai-tool-call-result');
+  if(!target)return;
+  try{await navigator.clipboard.writeText(target.textContent);button.textContent='Copied';setTimeout(()=>{button.textContent='Copy';},1200);}catch{showToast('Copy unavailable. Select the text manually.');}
+});
 function aiTaskPlanMarkup(tasks) {
   const items = Array.isArray(tasks) ? tasks.slice(0, 20) : [];
   const labels = { pending: 'Pending', in_progress: 'In progress', completed: 'Completed', blocked: 'Blocked' };
@@ -3461,7 +3485,7 @@ async function renderAiChat({ force = false } = {}) {
   const wasNearBottom = !oldMessages || oldMessages.scrollHeight - oldMessages.scrollTop - oldMessages.clientHeight < 120;
 
   const previous = panel.querySelector('#aiChatForm textarea');
-  if (!force && previous && panel.dataset.aiServer === String(server?.id) && Number(panel.dataset.aiExpiresAt) > Date.now() && (document.activeElement === previous || previous.form.dataset.aiPending === '1')) return;
+  if (!force && previous && panel.dataset.aiServer === String(server?.id) && (previous.form.dataset.aiPending === '1' || (Number(panel.dataset.aiExpiresAt) > Date.now() && (document.activeElement === previous || wasExpanded)))) return;
   const draft = previous && panel.dataset.aiServer === String(server?.id) ? { text: previous.value, image: previous.dataset.attachedImage, name: previous.dataset.attachedImageName } : null;
   const serial = ++aiRenderSerial;
   panel.setAttribute('aria-busy', 'true');
@@ -3535,22 +3559,37 @@ async function renderAiChat({ force = false } = {}) {
       let result = step.result;
       let isError = false;
       try { const parsed = JSON.parse(result); result = JSON.stringify(parsed, null, 2); isError = parsed.error !== undefined; } catch {}
-      return `<details class="ai-tool-call"><summary class="ai-tool-call-header"><span class="ai-tool-call-icon">${getToolIcon(step.tool)}</span><span class="ai-tool-call-name">${escapeHtml(step.tool.replaceAll('_', ' '))}</span><span class="ai-tool-call-status ${isError ? 'failed' : 'completed'}">${isError ? 'Failed' : 'Completed'}</span></summary>${step.args ? `<div class="ai-tool-call-args">${escapeHtml(JSON.stringify(step.args, null, 2))}</div>` : ''}<div class="ai-tool-call-result ${isError ? 'error' : ''}">${escapeHtml(result)}</div></details>`;
+      return `<details class="ai-tool-call"><summary class="ai-tool-call-header"><span class="ai-tool-call-icon">${getToolIcon(step.tool)}</span><span class="ai-tool-call-name">${escapeHtml(step.tool.replaceAll('_', ' '))}</span><span class="ai-tool-call-status ${isError ? 'failed' : 'completed'}">${isError ? 'Failed' : 'Completed'}</span></summary>${step.args ? `<div class="ai-tool-call-args">${escapeHtml(JSON.stringify(step.args, null, 2))}</div>` : ''}<div class="ai-tool-copy-row"><button type="button" class="secondary" data-ai-copy="tool">Copy</button></div><div class="ai-tool-call-result ${isError ? 'error' : ''}">${escapeHtml(result)}</div>${aiWorkspaceDiffMarkup(step.result)}</details>`;
     }).join('')}</div>` : '';
     const images = entry.images?.length ? `<div class="ai-images">${entry.images.filter((img) => /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(img)).map((img) => `<img src="${escapeHtml(img)}" alt="Attached image" loading="lazy">`).join('')}</div>` : '';
-    return `<div class="ai-row ${isUser ? 'is-user' : 'is-assistant'}"><span class="ai-avatar">${isUser ? 'You' : 'AI'}</span><div class="ai-bubble">${thinkingHtml}<div class="ai-bubble-text">${escapeHtml(content)}</div>${pluginSummary}${images}${steps}</div></div>`;
+    return `<div class="ai-row ${isUser ? 'is-user' : 'is-assistant'}"><span class="ai-avatar">${isUser ? 'You' : 'AI'}</span><div class="ai-bubble">${thinkingHtml}<div class="ai-bubble-text">${isUser ? escapeHtml(content) : aiReplyMarkup(content)}</div>${!isUser && /^(Interrupted task recovered from saved checkpoint|Interrupted\.|In-progress checkpoint\.)/.test(String(content||'')) ? '<button type="button" class="secondary" data-ai-resume-checkpoint>Resume checkpoint</button>' : ''}${pluginSummary}${images}${steps}</div></div>`;
   }).join('') : '<div class="ai-empty"><p class="empty-state">Ask about this server or request a repair.</p></div>';
-  panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</p><h2>AI chat</h2><p class="muted">${escapeHtml(server.name)} · ${config.fullAccess ? 'Full access · until stopped or signed out' : 'expires ' + escapeHtml(new Date(history.expiresAt).toLocaleTimeString())}</p></div><div class="ai-header-actions"><button type="button" class="secondary" data-action="ai-fullscreen" aria-label="Toggle fullscreen" aria-pressed="false">⛶</button><button type="button" class="secondary" data-action="ai-lock">Stop session</button><button type="button" class="secondary" data-action="ai-clear-history">Clear chat</button></div></div><p class="ai-notice muted">${config.fullAccess ? "Full access is enabled: the assistant can run shell commands with panel service privileges across the host." : "The assistant can read server files and logs, edit text files while stopped, send server console commands, and run limited diagnostics."} Content used in the chat is sent to your provider.</p>${config.saveHistory ? aiThreadMarkup(threads,selectedAiThread(server)) : ''}<div id="aiTaskPlan">${aiTaskPlanMarkup(history.tasks)}</div><div class="ai-messages" id="aiMessages">${bubbles}</div><form id="aiChatForm" class="ai-composer"><div class="ai-compose-toolbar"><button type="button" class="ai-attach" data-action="ai-attach-image" aria-label="Attach image">📷</button><span class="ai-model-badge">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</span></div><textarea name="message" rows="1" maxlength="12000" required placeholder="Message AI… (Enter to send, Shift+Enter for a new line)"></textarea><div class="ai-send-actions"><button type="button" class="secondary" data-action="ai-stop-stream" hidden>Stop</button><button type="submit" aria-label="Send message">Send</button></div></form></div>`;
+  panel.innerHTML = `<div class="ai-chat-shell"><div class="ai-chat-header"><div><p class="eyebrow">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</p><h2>AI chat</h2><p class="muted">${escapeHtml(server.name)} · ${config.fullAccess ? 'Full access · until stopped or signed out' : 'expires ' + escapeHtml(new Date(history.expiresAt).toLocaleTimeString())}</p></div><div class="ai-header-actions"><button type="button" class="secondary" data-action="ai-fullscreen" aria-label="Toggle fullscreen" aria-pressed="false">⛶</button><button type="button" class="secondary" data-action="ai-lock">Stop session</button><button type="button" class="secondary" data-action="ai-clear-history">Clear chat</button></div></div><p class="ai-notice muted">${config.fullAccess ? "Full access is enabled: the assistant can run shell commands with panel service privileges across the host." : "The assistant can read server files and logs, edit text files while stopped, send server console commands, and run limited diagnostics."} Content used in the chat is sent to your provider.</p>${config.saveHistory ? aiThreadMarkup(threads,selectedAiThread(server)) : ''}<div id="aiTaskPlan">${aiTaskPlanMarkup(history.tasks)}</div><div class="ai-messages" id="aiMessages">${bubbles}</div><div class="ai-jump-row"><button type="button" class="secondary" data-ai-jump>↓ Latest</button></div><form id="aiChatForm" class="ai-composer"><div class="ai-compose-toolbar"><button type="button" class="ai-attach" data-action="ai-attach-image" aria-label="Attach image">📷</button><span class="ai-model-badge">${escapeHtml(config.provider)} · ${escapeHtml(config.model)}</span>${config.fullAccess ? '<label class="ai-background-choice"><input type="checkbox" name="background" checked> Background (30 min)</label>' : ''}</div><textarea name="message" rows="1" maxlength="12000" required placeholder="Message AI… (Enter to send, Shift+Enter for a new line)"></textarea><div class="ai-send-actions"><button type="button" class="secondary" data-action="ai-stop-stream" hidden>Stop</button><button type="submit" aria-label="Send message">Send</button></div></form></div>`;
   panel.removeAttribute('aria-busy');
   const messages = panel.querySelector('#aiMessages'); if (messages) messages.scrollTop = wasNearBottom || previousScroll === null ? messages.scrollHeight : previousScroll;
   panel.dataset.aiServer = String(server.id);
   panel.dataset.aiExpiresAt = String(history.expiresAt);
-  if (wasExpanded) panel.querySelector('[data-action="ai-fullscreen"]')?.click();
+  if (wasExpanded || (!aiMobileMinimized && matchMedia('(max-width: 700px)').matches)) panel.querySelector('[data-action="ai-fullscreen"]')?.click();
+  const activeQuery=new URLSearchParams({serverId:String(server.id),threadId:selectedAiThread(server)});
+  api('/api/ai/chat/active?'+activeQuery).then(job=>{
+    if(!job.active||serial!==aiRenderSerial||!panel.isConnected||panel.dataset.aiServer!==String(server.id)||panel.querySelector('#aiChatForm')?.dataset.aiPending==='1')return;
+    const form=panel.querySelector('#aiChatForm'),input=form?.elements.message,send=form?.querySelector('[type="submit"]');if(!form||!input)return;
+    form.dataset.aiPending='1';form.dataset.aiTurn=job.id;input.readOnly=!job.canSteer;if(send){send.disabled=!job.canSteer;send.textContent=job.canSteer?(job.steerMode==='queue'?'Queue':'Steer'):'Working…';}
+    const bar=document.createElement('div');bar.className='ai-recovered-task';
+    const heading=document.createElement('strong'),preview=document.createElement('div'),activity=document.createElement('details'),summary=document.createElement('summary'),details=document.createElement('div');
+    preview.className='ai-recovered-preview';summary.textContent='Recent activity';activity.append(summary,details);
+    const cancel=document.createElement('button');cancel.type='button';cancel.className='secondary';cancel.textContent='Stop task';cancel.onclick=async()=>{cancel.disabled=true;try{await api('/api/ai/chat/stream/'+job.id+'/cancel',{method:'POST',body:'{}'});heading.textContent='Stop requested…';}catch(error){showToast(error.message);cancel.disabled=false;}};
+    bar.append(heading,preview,activity,cancel);panel.querySelector('#aiMessages')?.append(bar);
+    const paint=data=>{heading.textContent=data.status||'Background task running…';preview.textContent=data.reply||data.reasoning||'Working on your request…';details.textContent=(data.tools||[]).map(t=>t.tool+' · '+t.state).join('\n');if(data.tasks?.length){const plan=panel.querySelector('#aiTaskPlan');if(plan)plan.innerHTML=aiTaskPlanMarkup(data.tasks);}};
+    paint(job);
+    async function poll(){if(serial!==aiRenderSerial||!bar.isConnected||state.activeView!=='ai')return;try{const next=await api('/api/ai/chat/active?'+activeQuery,{timeoutMs:10000});if(!next.active||next.id!==job.id){delete form.dataset.aiPending;delete form.dataset.aiTurn;await renderAiChat({force:true});return;}paint(next);}catch(error){heading.textContent='Connection interrupted; checking task status…';if(error.status===401){delete form.dataset.aiPending;await renderAiChat({force:true});return;}}if(bar.isConnected)setTimeout(poll,1800);}
+    setTimeout(poll,1800);
+  }).catch(()=>{});
   const composer = panel.querySelector('#aiChatForm textarea');
   if (composer) {
     if (draft) { composer.value = draft.text; if (draft.image) { composer.dataset.attachedImage = draft.image; composer.dataset.attachedImageName = draft.name || 'image'; composer.required = false; } }
     updateAiAttachment(composer);
-    const grow = () => { composer.style.height = 'auto'; composer.style.height = `${Math.min(160, composer.scrollHeight)}px`; };
+    const grow = () => { composer.style.height = 'auto'; composer.style.height = `${Math.min(96, composer.scrollHeight)}px`; };
     composer.addEventListener('input', grow);
     composer.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && window.matchMedia('(hover: hover) and (pointer: fine)').matches) { event.preventDefault(); composer.form.requestSubmit(); }
@@ -3653,6 +3692,7 @@ function renderSettings() {
       <label>Custom API base URL <input name="baseUrl" type="url" placeholder="https://provider.example/v1" value="${escapeHtml(state.aiConfig?.baseUrl || '')}"></label>
       <label>Model <input name="model" id="aiModelSelect" list="aiModelOptions" required value="${escapeHtml(state.aiConfig?.model || '')}" placeholder="Type a model ID or load models"><datalist id="aiModelOptions"></datalist></label>
       <label>API key <input name="apiKey" id="aiProviderKey" type="password" autocomplete="new-password" placeholder="${state.aiConfig?.keyConfigured ? 'Saved — leave blank to keep' : 'Paste provider API key'}"></label>
+      <div class="ai-cli-management"><strong>OpenCode CLI</strong><p class="muted">Install the compatible, integrity-verified Linux CLI in the panel data directory. Unlock AI chat before installing. Existing global installations are not changed.</p><div class="row-actions"><button type="button" class="secondary" data-action="ai-cli-status">Check installation</button><button type="button" class="secondary" data-action="ai-cli-install">Install compatible CLI</button></div><span class="muted" id="aiCliStatus" aria-live="polite"></span></div>
       <button type="button" class="secondary" data-action="ai-load-models">Load available models</button>
       <span class="muted" id="aiModelsStatus" aria-live="polite"></span>
       <button type="submit">Save AI settings</button>
@@ -3758,7 +3798,14 @@ document.addEventListener('submit', async (event) => {
   const form = event.target;
   if (!['aiSettingsForm', 'aiFullAccessForm', 'aiPasswordForm', 'aiUnlockForm', 'aiChatForm'].includes(form.id)) return;
   event.preventDefault();
-  if (form.id === 'aiChatForm' && form.dataset.aiPending === '1') return;
+  if (form.id === 'aiChatForm' && form.dataset.aiPending === '1') {
+    const input=form.elements.message, message=input.value.trim(), turn=form.dataset.aiTurn;
+    if(!message||!turn||form.dataset.aiSteering==='1')return;
+    form.dataset.aiSteering='1';
+    try{await api('/api/ai/chat/stream/'+turn+'/steer',{method:'POST',body:JSON.stringify({message})});if(input.value.trim()===message){input.value='';input.dispatchEvent(new Event('input'));}showToast('Instruction queued for the next model step.');}
+    catch(error){showToast(error.message);}finally{delete form.dataset.aiSteering;}
+    return;
+  }
   const button = form.querySelector('button[type="submit"]');
   if (button) button.disabled = true;
   try {
@@ -3788,6 +3835,10 @@ document.addEventListener('submit', async (event) => {
       const message = textarea.value;
       const attachedImage = textarea.dataset.attachedImage || null;
       const attachedImageName = textarea.dataset.attachedImageName || null;
+      aiRetryDraft = {serverId:server.id,threadId:selectedAiThread(server),message,attachedImage,attachedImageName};
+      textarea.value = '';
+      delete textarea.dataset.attachedImage; delete textarea.dataset.attachedImageName;
+      updateAiAttachment(textarea); textarea.dispatchEvent(new Event('input'));
       
       // Immediately add user message to chat UI
       const messagesContainer = document.querySelector('#aiMessages');
@@ -3833,7 +3884,7 @@ document.addEventListener('submit', async (event) => {
       
       if (button) button.textContent = 'Thinking…';
       form.dataset.aiPending = '1';
-      textarea.readOnly = true;
+      textarea.readOnly = false;
       const attachButton = form.querySelector('[data-action="ai-attach-image"]');
       if (attachButton) attachButton.disabled = true;
       
@@ -3858,24 +3909,25 @@ document.addEventListener('submit', async (event) => {
         if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; messagesContainer.scrollTop = messagesContainer.scrollHeight; });
       };
       const hideStatus = () => { if (liveStatus) liveStatus.hidden = true; };
-      const appendThinking = (chunk) => {
-        const follow = nearBottom();
-        streamedThinking += chunk;
-        if (liveThinking) { if (liveThinking.hidden) liveThinking.open = true; liveThinking.hidden = false; }
+      let streamedText = '', streamedThinking = '', paintFrame = 0, followStream = false;
+      function paintStream() {
+        if (paintFrame) cancelAnimationFrame(paintFrame);
+        paintFrame = 0;
         if (liveThinkingContent) liveThinkingContent.textContent = streamedThinking;
-        if (follow) scrollToBottom(true);
-      };
-      const appendText = (chunk) => {
-        const follow = nearBottom();
-        streamedText += chunk;
         if (liveText) liveText.textContent = streamedText;
-        if (follow) scrollToBottom(true);
+        if (followStream) scrollToBottom(true);
+        followStream = false;
+      }
+      function scheduleStreamPaint() {
+        followStream = followStream || nearBottom();
+        if (!paintFrame) paintFrame = requestAnimationFrame(paintStream);
+      }
+      const appendThinking = (chunk) => {
+        streamedThinking += chunk;
+        if (liveThinking && liveThinking.hidden) { liveThinking.open = true; liveThinking.hidden = false; }
+        scheduleStreamPaint();
       };
-      let streamedText = '';
-      // Reasoning deltas are buffered here. Without this the first reasoning
-      // chunk threw "streamedThinking is not defined" and aborted the whole
-      // AI request halfway through streaming its answer.
-      let streamedThinking = '';
+      const appendText = (chunk) => { streamedText += chunk; scheduleStreamPaint(); };
       const upsertToolCall = (data, running) => {
         const follow = nearBottom();
         let node = toolCallNodes.get(data.id);
@@ -3891,7 +3943,7 @@ document.addEventListener('submit', async (event) => {
               <span class="ai-tool-call-status ${running ? 'running' : 'completed'}">${running ? 'Running' : 'Completed'}</span>
             </summary>
             <div class="ai-tool-call-args"></div>
-            <div class="ai-tool-call-result" hidden></div>
+            <div class="ai-tool-copy-row"><button type="button" class="secondary" data-ai-copy="tool">Copy</button></div><div class="ai-tool-call-result" hidden></div>
           `;
           toolCallNodes.set(data.id, node);
           if (liveToolCalls) liveToolCalls.appendChild(node);
@@ -3911,39 +3963,43 @@ document.addEventListener('submit', async (event) => {
           resultNode.hidden = false;
           resultNode.textContent = result;
           resultNode.classList.toggle('error', Boolean(data.error));
+          node.querySelector('.ai-workspace-diff')?.remove();
+          const diffMarkup=aiWorkspaceDiffMarkup(data.result);if(diffMarkup)resultNode.insertAdjacentHTML('afterend',diffMarkup);
         }
         if (follow) scrollToBottom(true);
       };
       
       try {
         const controller = new AbortController();
+        const resumeId = Array.from(crypto.getRandomValues(new Uint8Array(18)), n => n.toString(16).padStart(2,'0')).join('');
+        const resumeUrl = '/api/ai/chat/stream/' + resumeId;
+        form.dataset.aiTurn=resumeId;
+        if(button && !textarea.readOnly){button.disabled=false;button.textContent=state.aiConfig?.provider==='opencode'?'Queue':'Steer';textarea.placeholder=state.aiConfig?.provider==='opencode'?'Queue instructions for the next CLI step…':'Add instructions while working…';}
+        let cursor = 0;
         const stop = form.querySelector('[data-action="ai-stop-stream"]');
-        if (stop) { stop.hidden = false; stop.onclick = () => controller.abort(); }
+        if (stop) { stop.hidden = false; stop.onclick = async () => {
+          stop.disabled=true;
+          try { await api(resumeUrl+'/cancel',{method:'POST',body:'{}'}); }
+          catch { showToast('Could not confirm cancellation. Reconnect window is bounded; verify the server state.'); }
+          finally { controller.abort();stop.disabled=false; }
+        }; }
+
         const timer = state.aiConfig?.fullAccess ? null : setTimeout(() => controller.abort(), 600000);
         let finished = false;
         try {
-          const response = await fetch('/api/ai/chat/stream', {
-            method: 'POST', credentials: 'include', cache: 'no-store',
-            headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-NexusPanel-Request': '1' },
-            body: JSON.stringify({ serverId: server.id, threadId: selectedAiThread(server) || undefined, message, attachedImage, attachedImageName }),
-            signal: controller.signal,
-          });
-          if (!response.ok) {
-            const data = await response.json().catch(() => ({}));
-            const error = new Error(data.error || 'AI request failed (' + response.status + ')');
-            error.status = response.status; throw error;
-          }
-          if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw new Error('AI streaming is unavailable. Check the panel reverse proxy.');
-          const reader = response.body.getReader(), decoder = new TextDecoder();
-          let buffer = '';
+          const headers = { Accept:'text/event-stream','Content-Type':'application/json','X-NexusPanel-Request':'1' };
+          const body = JSON.stringify({serverId:server.id,threadId:selectedAiThread(server)||undefined,message,attachedImage,attachedImageName,resumeId,background:form.elements.background?.checked===true});
           const handle = (frame) => {
-            let event = '', lines = [];
+            let event = '', lines = [], eventId = 0;
             for (const line of frame.split(/\r?\n/)) {
               if (line.startsWith('event:')) event = line.slice(6).trim();
+              if (line.startsWith('id:')) eventId = Number(line.slice(3).trim());
               if (line.startsWith('data:')) lines.push(line.slice(5).trimStart());
             }
             if (!lines.length) return;
+            if (eventId && eventId <= cursor) return;
             const data = JSON.parse(lines.join('\n'));
+            if (eventId) cursor=eventId;
             if (event === 'start') liveStatus.querySelector('.ai-thinking-text').textContent = 'Working…';
             if (event === 'status') { liveStatus.hidden = false; liveStatus.querySelector('.ai-thinking-text').textContent = data.text; }
             if (event === 'thinking') { hideStatus(); appendThinking(data.text || ''); }
@@ -3962,33 +4018,39 @@ document.addEventListener('submit', async (event) => {
             if (event === 'done') {
               finished = true; hideStatus();
               if (data.reply && !streamedText) appendText(data.reply);
-              if (data.expiresAt) document.querySelector('#aiChatPanel').dataset.aiExpiresAt = String(data.expiresAt);
+              paintStream();
+              if (liveText) liveText.innerHTML=aiReplyMarkup(streamedText || data.reply || '');
+              const currentPanel = document.querySelector('#aiChatPanel');
+              if (data.expiresAt && currentPanel && currentPanel.dataset.aiServer === String(server.id)) currentPanel.dataset.aiExpiresAt = String(data.expiresAt);
             }
-            if (event === 'error') throw new Error(data.error || 'AI request failed.');
+            if (event === 'error') {const error=new Error(data.error || 'AI request failed.');error.terminal=true;throw error;}
           };
-          while (true) {
-            const { value, done } = await reader.read();
-            buffer += decoder.decode(value, { stream: !done });
-            let boundary;
-            while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
-              const frame = buffer.slice(0, boundary.index);
-              buffer = buffer.slice(boundary.index + boundary[0].length);
-              handle(frame);
-            }
-            if (done) break;
+          for (let attempt=0;!finished;attempt++) {
+            let reader;
+            try {
+              const response=await fetch(attempt===0?'/api/ai/chat/stream':resumeUrl+'?after='+cursor,{method:attempt===0?'POST':'GET',credentials:'include',cache:'no-store',headers,body:attempt===0?body:undefined,signal:controller.signal});
+              if(!response.ok){const data=await response.json().catch(()=>({}));const error=new Error(data.error||'AI request failed ('+response.status+')');error.status=response.status;error.terminal=response.status<500;throw error;}
+              if(!response.body||!response.headers.get('content-type')?.includes('text/event-stream')){const error=new Error('AI streaming unavailable. Check reverse proxy.');error.terminal=true;throw error;}
+              reader=response.body.getReader();const decoder=new TextDecoder();let buffer='';
+              while(!finished){const {value,done}=await reader.read();buffer+=decoder.decode(value,{stream:!done});let boundary;while((boundary=/\r?\n\r?\n/.exec(buffer))){const frame=buffer.slice(0,boundary.index);buffer=buffer.slice(boundary.index+boundary[0].length);handle(frame);}if(done)break;}
+              if(!finished)throw new Error('Stream disconnected before completion.');
+            }catch(error){
+              if(finished||controller.signal.aborted||error.terminal||attempt>=5)throw error;
+              liveStatus.hidden=false;liveStatus.querySelector('.ai-thinking-text').textContent='Reconnecting to the same task… ('+(attempt+1)+'/5)';
+              await new Promise(resolve=>setTimeout(resolve,Math.min(8000,1000*2**attempt)));
+            }finally{if(reader)await reader.cancel().catch(()=>{});}
           }
-          if (!finished) throw new Error('AI stream ended before completion.');
         } finally { clearTimeout(timer); if (stop) { stop.hidden = true; stop.onclick = null; } }
         
-        textarea.value = '';
-        delete textarea.dataset.attachedImage;
-        delete textarea.dataset.attachedImageName;
+        aiRetryDraft = null;
       } catch (error) {
+        paintStream();
         hideStatus();
-        if (liveText && !streamedText) {
-          liveText.style.color = 'var(--red)';
-          liveText.textContent = error.message || 'AI request failed.';
-        }
+        const failure = document.createElement('div'); failure.className='ai-interruption'; failure.setAttribute('role','alert');
+        failure.textContent = error.name === 'AbortError' ? 'Request interrupted. Check any completed tool actions before continuing.' : 'Interrupted: ' + (error.message || 'AI request failed.');
+        const retry=document.createElement('button');retry.type='button';retry.className='secondary';retry.textContent='Resume / retry';
+        retry.onclick=()=>{const draft=aiRetryDraft;if(!draft||draft.serverId!==activeServer()?.id||draft.threadId!==selectedAiThread(activeServer()))return;textarea.value='Continue the previous task. First verify completed actions and current state; do not repeat successful changes. Original request: '+draft.message;textarea.value=textarea.value.slice(0,12000);textarea.dispatchEvent(new Event('input'));textarea.focus();};
+        failure.append(document.createElement('br'),retry);assistantRow.querySelector('.ai-bubble')?.append(failure);
         if (error.status === 401) renderAiChat({ force: true }).catch(() => {});
         throw error;
       }
@@ -3999,7 +4061,7 @@ document.addEventListener('submit', async (event) => {
   } finally {
     if (button) { button.disabled = false; if (form.id === 'aiChatForm') button.textContent = 'Send'; }
     if (form.id === 'aiChatForm' && form.elements.message) {
-      delete form.dataset.aiPending; form.elements.message.readOnly = false;
+      delete form.dataset.aiPending; delete form.dataset.aiTurn; form.elements.message.readOnly = false; form.elements.message.placeholder='Message AI…';
       const attachButton = form.querySelector('[data-action="ai-attach-image"]'); if (attachButton) attachButton.disabled = false;
     }
   }
@@ -4010,6 +4072,7 @@ document.addEventListener('click', (event) => {
   if (!button) return;
   const shell = button.closest('.ai-chat-shell');
   const expanded = shell.classList.toggle('ai-expanded');
+  aiMobileMinimized = !expanded;
   if (typeof shell.showPopover === 'function') {
     if (expanded) {
       try { shell.setAttribute('popover', 'manual'); shell.showPopover(); }
@@ -4032,6 +4095,19 @@ document.addEventListener('change', (event) => {
   if (select) select.value = ''; document.querySelector('#aiModelOptions')?.replaceChildren();
 });
 
+document.addEventListener('click',async event=>{
+  const button=event.target.closest('[data-action="ai-cli-status"],[data-action="ai-cli-install"]');if(!button)return;
+  const form=button.closest('#aiSettingsForm'),status=form?.querySelector('#aiCliStatus');if(!status)return;
+  const install=button.dataset.action==='ai-cli-install';
+  if(install&&!window.confirm('Install the pinned OpenCode CLI for NexusPanel? This downloads approximately 80 MB and stores the executable in the panel data directory.'))return;
+  button.disabled=true;status.textContent=install?'Preparing verified installation…':'Checking OpenCode…';let timer;
+  const describe=data=>data.installing?data.progress||'Installing…':data.installed?`OpenCode ${data.version} · ${data.compatible?'compatible':'incompatible CLI'}`:data.supported?'Not installed. Compatible Linux installer available.':'Managed installation unavailable on this host.';
+  try{
+    if(install){timer=setInterval(async()=>{try{const data=await api('/api/ai/opencode/status',{timeoutMs:35000});if(data.installing&&status.isConnected)status.textContent=data.progress;}catch{}},5000);await api('/api/ai/opencode/install',{method:'POST',body:JSON.stringify({confirm:true}),timeoutMs:220000});}
+    const data=await api('/api/ai/opencode/status',{timeoutMs:35000});status.textContent=describe(data);
+    if(install&&data.compatible&&form.elements.provider.value==='opencode')form.querySelector('[data-action="ai-load-models"]')?.click();
+  }catch(error){status.textContent=error.message;}finally{clearInterval(timer);button.disabled=false;}
+});
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('[data-action="ai-load-models"]');
   if (!button) return;

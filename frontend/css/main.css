@@ -4237,3 +4237,45 @@ button:disabled {
 .ai-thread-toolbar select { width:100%; max-width:100%; }
 .ai-thread-toolbar button { min-height:40px; }
 @media(max-width:700px) { .ai-thread-toolbar button { min-height:44px; } .ai-thread-toolbar select { font-size:16px; } }
+
+/* Compact mobile-first agent workspace. */
+.ai-interruption { margin-top:.6rem; padding:.7rem; border:1px solid var(--line); border-radius:10px; color:var(--text); background:var(--panel-2); overflow-wrap:anywhere; }
+.ai-interruption button { margin-top:.4rem; }
+@media(max-width:700px){
+ .ai-expanded { gap:.45rem; padding:max(8px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left)); }
+ .ai-expanded .ai-chat-header { gap:.35rem; align-items:center; }
+ .ai-expanded .ai-chat-header .eyebrow { font-size:.65rem; max-width:40vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin:0; }
+ .ai-expanded .ai-chat-header h2 { font-size:1rem; margin:0; }
+ .ai-expanded .ai-header-actions { gap:.25rem; justify-content:flex-end; }
+ .ai-expanded .ai-header-actions button { font-size:.7rem; min-height:40px; padding:.3rem .5rem; }
+ .ai-expanded .ai-notice { font-size:.65rem; margin:0; line-height:1.2; max-height:2.5em; overflow:auto; }
+ .ai-expanded .ai-messages { min-height:0; max-height:none; padding:.25rem 0; gap:.5rem; }
+ .ai-expanded .ai-row { gap:.25rem; }
+ .ai-expanded .ai-avatar { display:none; }
+ .ai-expanded .ai-bubble { max-width:100%; padding:.65rem; font-size:.9rem; }
+ .ai-expanded .ai-composer { padding:.4rem; border-radius:14px; gap:.25rem; }
+ .ai-expanded .ai-composer textarea { font-family:inherit; min-height:38px; max-height:96px; line-height:1.35; font-size:16px; }
+ .ai-expanded .ai-send-actions { display:flex; justify-content:flex-end; gap:.4rem; }
+ .ai-expanded .ai-send-actions button { width:auto; min-width:70px; min-height:40px; padding:.4rem .8rem; }
+ .ai-expanded .ai-thread-toolbar { gap:.25rem; }
+ .ai-expanded .ai-thread-toolbar button { min-height:36px; font-size:.72rem; padding:.25rem .4rem; }
+ .ai-expanded .ai-thread-toolbar label { font-size:.72rem; flex-basis:120px; }
+ .ai-expanded .ai-tool-call-result { max-height:130px; font-size:.7rem; }
+}
+
+.ai-jump-row{display:flex;justify-content:flex-end;flex-shrink:0}
+.ai-jump-row button{min-height:30px;padding:.2rem .55rem;font-size:.75rem}
+.ai-code-card{margin:.55rem 0;border:1px solid var(--line);border-radius:10px;overflow:hidden;max-width:100%;white-space:normal}
+.ai-code-header{display:flex;align-items:center;justify-content:space-between;padding:.35rem .55rem;background:var(--panel-2);gap:.5rem;font-size:.75rem}
+.ai-code-header button{min-height:30px;padding:.2rem .55rem}
+.ai-code-card pre{margin:0;padding:.75rem;max-width:100%;overflow:auto;white-space:pre;tab-size:2;font-family:monospace;font-size:.8rem;line-height:1.5}
+
+.ai-tool-copy-row{display:flex;justify-content:flex-end;padding:.25rem .45rem}.ai-tool-copy-row button{font-size:.72rem;min-height:30px;padding:.2rem .55rem}
+
+.ai-background-choice{display:inline-flex;align-items:center;gap:.25rem;font-size:.72rem;white-space:nowrap}.ai-background-choice input{min-height:auto;width:16px;height:16px}
+
+.ai-cli-management{border:1px solid var(--line);border-radius:12px;padding:.7rem;display:grid;gap:.4rem}.ai-cli-management .row-actions{flex-wrap:wrap}.ai-cli-management p{margin:0}
+
+.ai-recovered-task{display:grid;gap:.5rem;padding:.65rem;border:1px solid var(--line);border-radius:12px;background:var(--panel-2);min-width:0}.ai-recovered-preview,.ai-recovered-task details div{white-space:pre-wrap;overflow-wrap:anywhere}.ai-recovered-task details div{font-size:.78rem;max-height:200px;overflow:auto}.ai-recovered-task button{justify-self:start}
+
+.ai-workspace-diff{border:1px solid var(--line);border-radius:8px;overflow:hidden;margin:.4rem 0}.ai-workspace-diff-label{padding:.4rem;font-size:.72rem;overflow-wrap:anywhere}.ai-workspace-diff pre{padding:0;margin:0;overflow:auto;font-size:.75rem;max-height:220px;line-height:1.5}.ai-workspace-diff pre span{display:block;padding:0 .4rem;min-width:max-content}.ai-workspace-diff .diff-added{background:rgba(34,197,94,.15)}.ai-workspace-diff .diff-removed{background:rgba(239,68,68,.15)}

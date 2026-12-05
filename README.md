@@ -170,3 +170,16 @@ scripts. See the [ASF protocol](docs/ASF-PROTOCOL.md) for isolation details.
 NexusPanel is MIT licensed. The repair model is derived from
 [Cactus Compute Needle 2](https://huggingface.co/Cactus-Compute/needle2); see
 its upstream license and the [model documentation](ai/needle2/README.md).
+
+### AI agent runtime (v1.1.1 development)
+
+- Reconnectable chat streams replay bounded missed events rather than resubmitting the prompt. Full-access owners can opt into a background turn (maximum 30 minutes), and a returning chat displays the current response, recent tool states, task plan and cancellation/steering controls. Standard reconnect grace remains 60 seconds. Logout, session revocation, or disabling AI still cancels authorization.
+- Native API steering is applied at model/tool boundaries. OpenCode instructions are queued for a subsequent CLI invocation in the existing session, not injected into a running command. The CLI continuation budget is four invocations within the turn budget.
+- Transient provider HTTP failures are retried up to three attempts before executing tools. Incomplete provider streams fail visibly. Tool mutations are never automatically replayed.
+- Save conversation history to retain encrypted checkpoint text and task lists. A backend restart marks saved in-progress checkpoints as interrupted; resume explicitly after verifying actual server state. No background process or uncertain file mutation is automatically restarted.
+- Native full-access turns permit up to 80 model rounds. Older conversation context and tool output are compacted within bounded budgets. Four new server-scoped read-only tools support directory pagination, line ranges, text-file SHA-256 and bounded recursive literal search.
+- AI Settings can install the pinned compatible OpenCode 1.19.5 binary on glibc Linux x64 or arm64 after an unlocked owner explicitly confirms. The package integrity is pinned and verified, no npm postinstall scripts run, and the global CLI is not replaced. An explicitly configured executable overrides the managed installer. Live provider availability is independent of CLI installation.
+
+`npm run test:ai` includes isolated runtime fixtures. To exercise the real 65-second disconnect case, run `NEXUS_RUNTIME_LONG_RECONNECT=1 node tests/ai-runtime.test.js`.
+
+The coding workspace also adds 12 native tools: `read_multiple_files`, `workspace_tree`, `glob_files`, `compare_files`, `preview_file_edit`, `apply_file_edit`, `create_text_file`, `copy_text_file`, `validate_config_file`, `find_code_symbols`, `file_line_count`, and `directory_inventory`. The tools retain the selected server's path restrictions; writes require the stopped-server file-operation lock. Exact edits reject stale SHA-256 hashes, ambiguous matches and overlapping replacements, atomically replace text, and verify the resulting hash. New files and copies cannot overwrite existing destinations. The UI displays escaped added/removed line previews; these are bounded changed-region diffs, not Git unified patches. Source declaration detection is heuristic and supported files are limited to editable UTF-8 text up to 128 KB. Full-access terminal use remains subject to the existing authorization and command lifecycle. `npm run test:ai` includes a dedicated workspace fixture suite.

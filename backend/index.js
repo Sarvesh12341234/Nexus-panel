@@ -4503,6 +4503,11 @@ const aiChat = createAiChat({
       if (!Object.hasOwn(allowed, command) || !allowed[command].some((permitted) => JSON.stringify(permitted) === JSON.stringify(argv))) throw new Error('Only fixed diagnostic terminal commands are available.');
       return runAgentTerminal(db, repairAgentSecret(), { command: args.command, args: args.args, server, purpose: 'ai-chat', timeoutMs: 8000 });
     }
+    if (require('./ai_workspace_tools').names.has(name)) return require('./ai_workspace_tools').execute(name,args,{
+      resolve:relative=>safeServerFile(server,relative),visible:isUserVisibleServerEntry,editable:(relative,size)=>fileDescriptor(relative,size).editable,signal:context?.signal,
+      beginWrite:()=>beginServerFileOperation(server.id),audit:(operation,relative)=>logFixed({serverId:server.id,category:'files',title:'AI '+operation.replaceAll('_',' '),detail:relative,source:'ai-chat',actorUserId:user.id})
+    });
+    if (require('./ai_file_inspection').names.has(name)) return require('./ai_file_inspection').inspect(name,args,{resolve:relative=>safeServerFile(server,relative),visible:isUserVisibleServerEntry,editable:(relative,size)=>fileDescriptor(relative,size).editable,signal:context?.signal});
     if (require('./ai_text_tools').names.has(name)) return require('./ai_text_tools').executeTextTool(name, args);
     if (name === 'web_search') return require('./ai_nexus_search').nexusSearch(args, { signal: context?.signal });
     if (name === 'read_web_page') return require('./ai_nexus_search').nexusPage(args, { signal: context?.signal });

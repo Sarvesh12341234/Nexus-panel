@@ -1,0 +1,2 @@
+0295a82296c698fca0a67eea8a639a2b4a1ddd9b867a04cc98ab519d0130a826  nexuspanel-host-v1.1.1-linux-installer.sh
+f4ed0745b7ffe2a3567a3418a33ca270b26eee00a7e1048a350a080e7b9b4a27  nexuspanel-normal-v1.1.1-linux-installer.sh
