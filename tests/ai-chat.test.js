@@ -7,7 +7,7 @@ const { DatabaseSync } = require('node:sqlite');
 const express = require('express');
 const { hashPassword, verifyPassword } = require('../backend/auth');
 const { createAiChat, TTL } = require('../backend/ai_chat');
-const { runFullTerminal } = require('../backend/ai_full_terminal');
+const { runFullTerminal, runAuthorizedTerminal } = require('../backend/ai_full_terminal');
 const { names: textToolNames, executeTextTool } = require('../backend/ai_text_tools');
 const { TOOLS } = require('../backend/ai_chat');
 for (const name of textToolNames) assert.equal(TOOLS.filter(tool => tool.name === name).length, 1);
@@ -35,7 +35,7 @@ assert.throws(() => executeTextTool('unknown', {}), /Unknown text tool/);
   db.exec('CREATE TABLE panel_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   let now = Date.now(); const originalNow = Date.now; Date.now = () => now;
   let providerCalls = [], operations = [], round = 0, requestedTool = 'server_info', blankFinal = false;
-  let modelListKey = '', streamRound = 0, requestedArgs = {};
+  let modelListKey = '', streamRound = 0, requestedArgs = {}, streamTool = 'server_info', streamArgs = {};
   const fetchImpl = async (url, options) => {
     if (url.endsWith('/models')) {
       modelListKey = options.headers.Authorization || options.headers['x-api-key'];
@@ -48,7 +48,7 @@ assert.throws(() => executeTextTool('unknown', {}), /Unknown text tool/);
       const chunk = data => encoder.encode('data: ' + JSON.stringify(data) + '\n\n');
       const events = streamRound++ % 2 === 0 ? [
         { choices: [{ delta: { reasoning_content: 'Checking server. ' } }] },
-        { choices: [{ delta: { tool_calls: [{ index: 0, id: 'stream-call', function: { name: 'server_info', arguments: '{}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, id: 'stream-call', function: { name: streamTool, arguments: JSON.stringify(streamArgs) } }] } }] },
       ] : [{ choices: [{ delta: { content: 'Stream checked.' } }] }];
       return new Response(new ReadableStream({
         async start(controller) {
@@ -67,7 +67,7 @@ assert.throws(() => executeTextTool('unknown', {}), /Unknown text tool/);
   };
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => { req.user = { id: 1, role: req.headers['x-role'] || 'owner', session_id: req.headers['x-session'] || 'one' }; next(); });
-  const ai = createAiChat({ db, dataDir: dir, hashPassword, verifyPassword, fetchImpl, requireAuth: (_req, _res, next) => next(), getServer: (id) => ({ id: Number(id) }), executeTool: async (name, args, server) => { operations.push({ name, args, server }); return textToolNames.has(name) ? executeTextTool(name, args) : { status: 'online' }; } });
+  const ai = createAiChat({ db, dataDir: dir, hashPassword, verifyPassword, fetchImpl, requireAuth: (_req, _res, next) => next(), getServer: (id) => ({ id: Number(id) }), executeTool: async (name, args, server, user, context) => { const fullAccess=context.authorizeFullAccess(); operations.push({ name, args, server, fullAccess, authorize:context.authorizeFullAccess }); if(name==='terminal'&&fullAccess)return runAuthorizedTerminal(name,args,dir,context); return textToolNames.has(name) ? executeTextTool(name, args) : { status: 'online' }; } });
   app.use('/ai', ai.router); app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
   const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   async function request(route, method = 'GET', body, headers = {}) {
@@ -125,14 +125,28 @@ assert.throws(() => executeTextTool('unknown', {}), /Unknown text tool/);
     await request('/chat', 'POST', { serverId: 42, message: 'Run a command' });
     assert.equal(operations.at(-1).name, 'full_terminal');
     assert.ok(providerCalls[0].body.tools.some((tool) => tool.function.name === 'full_terminal'));
+    assert.equal(operations.at(-1).fullAccess, true);
+    requestedTool='terminal'; requestedArgs={command:process.execPath,args:['-e','console.log("unrestricted-fixture")']}; round=0; providerCalls=[];
+    const unrestricted=await request('/chat','POST',{serverId:42,message:'Run a full-access test'});
+    assert.match(unrestricted.body.steps.at(-1).result,/unrestricted-fixture/);
+    assert.equal(operations.at(-1).fullAccess,true);
+    assert.match(providerCalls[0].body.tools.find(t=>t.function.name==='terminal').function.description,/Full-access terminal/);
+    for(const name of ['web_search','read_web_page','search_images'])assert.ok(providerCalls[0].body.tools.some(t=>t.function.name===name));
+    const authorize=operations.at(-1).authorize;
     assert.equal((await request('/full-access', 'PUT', { enabled: false })).body.fullAccess, false);
+    assert.equal(authorize(),false);
+    requestedTool='full_terminal'; requestedArgs={};
     await request('/unlock', 'POST', { password: 'correct-password' });
     const count = operations.length; round = 0; providerCalls = [];
     await request('/chat', 'POST', { serverId: 42, message: 'Run a command' });
     assert.equal(operations.length, count);
     assert.ok(!providerCalls[0].body.tools.some((tool) => tool.function.name === 'full_terminal'));
     assert.match(providerCalls[1].body.messages.at(-1).content, /disabled tool/);
-    requestedTool = 'server_info';
+    requestedTool='terminal'; requestedArgs={command:'ls',args:[]}; round=0; providerCalls=[];
+    await request('/chat','POST',{serverId:42,message:'Run diagnostic'});
+    assert.equal(operations.at(-1).fullAccess,false);
+    assert.match(providerCalls[0].body.tools.find(t=>t.function.name==='terminal').function.description,/diagnostic/);
+    requestedTool = 'server_info'; requestedArgs={};
     const terminal = await runFullTerminal('node -e "process.stdout.write(\'full-access-test\')"', dir);
     assert.equal(terminal.exitCode, 0); assert.equal(terminal.stdout, 'full-access-test');
     now += TTL + 1;
@@ -172,6 +186,13 @@ assert.throws(() => executeTextTool('unknown', {}), /Unknown text tool/);
     assert.ok(transcript.indexOf('event: tool_end') < transcript.indexOf('event: done'));
     assert.match(transcript, /Stream checked/);
     assert.equal(providerCalls.at(-1).url, 'https://gateway.example/v1/chat/completions');
+    assert.equal((await request('/full-access','PUT',{enabled:true,password:'correct-password'})).status,200);
+    await request('/unlock','POST',{password:'correct-password'});
+    streamTool='terminal';streamArgs={command:process.execPath,args:['-e','console.log("stream-full-fixture")']};streamRound=0;
+    const fullStream=await fetch('http://127.0.0.1:'+server.address().port+'/ai/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId:42,message:'Run full terminal'})});
+    assert.match(await fullStream.text(),/stream-full-fixture/);
+    assert.equal(operations.at(-1).fullAccess,true);
+    streamTool='server_info';streamArgs={};
     assert.equal((await request('/settings', 'PUT', { provider: 'custom', model: 'custom-test', baseUrl: 'https://other.example/v1', enabled: true })).status, 200);
     await request('/models', 'POST', { provider: 'custom', baseUrl: 'https://other.example/v1' });
     assert.notEqual(modelListKey, 'Bearer custom-key');

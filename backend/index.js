@@ -4432,9 +4432,12 @@ const aiChat = createAiChat({
   hashPassword, verifyPassword, requireAuth, getServer: getServerOr404, getServerDirectory: ensureServerDirs,
   getPanelSessionDeadline: (id, userId) => require('./auth').panelSessionDeadline(db, id, userId),
   executeTool: async (name, args, server, user, context) => {
-    if (name === 'full_terminal') {
-      logFixed({ serverId: server.id, category: 'security', title: 'AI full-access command', detail: 'A shell command was executed with panel service privileges.', source: 'ai-chat', actorUserId: user.id });
-      return require('./ai_full_terminal').runFullTerminal(args.command, ensureServerDirs(server), context);
+    const fullAccess = user.role === 'owner' && context?.authorizeFullAccess?.() === true;
+    if (['full_terminal', 'create_admin', 'manage_plugin'].includes(name) && !fullAccess) throw new Error('An active owner full-access session is required.');
+    if (name === 'full_terminal' || (name === 'terminal' && fullAccess)) {
+      context.signal?.throwIfAborted();
+      logFixed({ serverId: server.id, category: 'security', title: 'AI full-access command', detail: 'A command was requested with panel service privileges.', source: 'ai-chat', actorUserId: user.id });
+      return require('./ai_full_terminal').runAuthorizedTerminal(name, args, ensureServerDirs(server), context);
     }
     if (name === 'restart_server') {
       if (!hasJavaEula(server)) throw new Error('Agree to the Minecraft EULA first.');
@@ -4560,11 +4563,7 @@ const aiChat = createAiChat({
         return { path: target.relative, entries: entries.filter((entry) => !entry.isSymbolicLink() && isUserVisibleServerEntry(path.posix.join(target.relative.replaceAll('\\', '/'), entry.name))).slice(0, 300).map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' })) };
       }
       if (!target.relative) throw new Error('Choose a file inside the server directory.');
-      if (name === 'read_file') {
-        const stats = await fs.promises.stat(target.absolute);
-        if (!stats.isFile() || !fileDescriptor(target.relative, stats.size).editable || stats.size > 128 * 1024) throw new Error('Only text files up to 128 KB can be read.');
-        return { path: target.relative, content: (await fs.promises.readFile(target.absolute, 'utf8')).slice(0, 16000), truncated: stats.size > 16000 };
-      }
+      if (name === 'read_file') return require('./ai_file_inspection').inspect(name,args,{resolve:relative=>safeServerFile(server,relative),visible:isUserVisibleServerEntry,editable:(relative,size)=>fileDescriptor(relative,size).editable,signal:context?.signal});
       const content = String(args.content ?? '');
       if (Buffer.byteLength(content) > 128 * 1024 || !fileDescriptor(target.relative, Buffer.byteLength(content)).editable) throw new Error('Only text files up to 128 KB can be written.');
       const release = beginServerFileOperation(server.id);
