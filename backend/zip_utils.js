@@ -13,16 +13,28 @@ function assertSafeArchiveEntry(entry, destination) {
   if (raw.startsWith('/') || /^[a-zA-Z]:/.test(raw)) {
     throw new Error(`Archive entry uses an absolute path and was blocked: ${entry}`);
   }
+  if (raw.split('/').includes('..')) throw new Error(`Archive entry escapes the extraction folder and was blocked: ${entry}`);
+  if (process.platform === 'win32' && raw.split('/').some((part) => part && part !== '.' && (
+    /[:<>"|?*\u0000-\u001f]|[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part)
+  ))) throw new Error(`Archive entry has an invalid Windows path: ${entry}`);
   const resolvedDestination = path.resolve(destination);
   const resolvedEntry = path.resolve(resolvedDestination, raw);
   const relative = path.relative(resolvedDestination, resolvedEntry);
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
     throw new Error(`Archive entry escapes the extraction folder and was blocked: ${entry}`);
   }
+  let current = resolvedDestination;
+  for (const part of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    const stats = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (stats?.isSymbolicLink() || (stats?.isFile() && stats.nlink > 1)) {
+      throw new Error(`Archive destination contains a link: ${entry}`);
+    }
+  }
 }
 
 function assertSafeArchive(archivePath, destination) {
-  for (const entry of zipEntries(archivePath)) assertSafeArchiveEntry(entry, destination);
+  for (const entry of archiveEntries(archivePath)) assertSafeArchiveEntry(entry, destination);
 }
 
 function extractArchive(archivePath, destination) {
@@ -37,7 +49,7 @@ function isZipFile(archivePath) {
   try {
     const local = Buffer.alloc(4);
     fs.readSync(fd, local, 0, 4, 0);
-    if (local.readUInt32LE(0) !== 0x04034b50) return false;
+    if (![0x04034b50, 0x06054b50, 0x06064b50].includes(local.readUInt32LE(0))) return false;
     const tailSize = Math.min(stats.size, 65557);
     const tail = Buffer.alloc(tailSize);
     fs.readSync(fd, tail, 0, tailSize, stats.size - tailSize);
@@ -84,7 +96,7 @@ function preferBsdTar(onlyOnWindows = false) {
 
 function assertNoArchiveLinks(archivePath, command, args) {
   const result = runArchiveTool(command, args);
-  if (!result || result.status !== 0) return;
+  if (!result || result.status !== 0) throw new Error(`Could not verify archive file types: ${path.basename(archivePath)}`);
   const lines = result.stdout.split(/\r?\n/).filter(Boolean);
   const blockedEntry = lines.find((line) => /^[lhbcp][rwxStTs-]{9}\s/.test(line));
   if (blockedEntry) {
@@ -100,7 +112,11 @@ function archiveEntries(archivePath) {
       throw new Error('This file is not a complete valid ZIP archive.');
     }
     const entries = zipEntries(archivePath);
-    assertNoArchiveLinks(archivePath, 'unzip', ['-Z', '-l', archivePath]);
+    if (process.platform === 'win32') {
+      assertNoArchiveLinks(archivePath, preferBsdTar(true) ? 'bsdtar' : 'tar.exe', ['-tvf', archivePath]);
+    } else if (entries.length) {
+      assertNoArchiveLinks(archivePath, 'unzip', ['-Z', '-l', archivePath]);
+    }
     return entries;
   }
   if (['gzip', 'bzip2', 'xz', 'zstd'].includes(format)) {
@@ -134,11 +150,13 @@ function archiveEntries(archivePath) {
   throw new Error(`bsdtar (libarchive-tools) is required to list ${format.toUpperCase()} archives.`);
 }
 
-function archiveCollisions(archivePath, destination) {
-  return archiveEntries(archivePath)
-    .filter((entry) => !entry.endsWith('/'))
-    .filter((entry) => fs.existsSync(path.join(destination, entry)))
-    .slice(0, 50);
+function archiveCollisions(archivePath, destination, entries = archiveEntries(archivePath)) {
+  const collisions = [];
+  for (const entry of entries) {
+    if (!entry.endsWith('/') && fs.existsSync(path.join(destination, entry))) collisions.push(entry);
+    if (collisions.length >= 50) break;
+  }
+  return collisions;
 }
 
 function decompressSingleFile(archivePath, destination, format, options) {
@@ -172,23 +190,25 @@ function decompressSingleFile(archivePath, destination, format, options) {
 
 function extractArchiveInto(archivePath, destination, options = {}) {
   fs.mkdirSync(destination, { recursive: true });
+  if (fs.realpathSync(destination) !== path.resolve(destination)) throw new Error('Archive destination contains a symlink.');
   const format = archiveFormat(archivePath);
   if (format === 'zip') {
     const entries = archiveEntries(archivePath);
-    // An empty listing means the archive tooling failed, so the Zip Slip guard
-    // below cannot run. Extracting an empty archive is a no-op, so bail out
-    // instead of unzipping without validation.
+    // An empty ZIP is a valid no-op.
     if (!entries.length) return;
     // Zip Slip defense: every entry must stay inside the destination. Reuse the
-    // listing we already have instead of spawning a second unzip/PowerShell pass.
+    // listing we already have instead of spawning another archive-listing pass.
     for (const entry of entries) assertSafeArchiveEntry(entry, destination);
     const mode = ['replace', 'skip', 'fail'].includes(options.mode) ? options.mode : 'replace';
-    const unzipArgs = mode === 'skip' ? ['-n', '-q', archivePath, '-d', destination] : mode === 'fail' ? ['-q', archivePath, '-d', destination] : ['-o', '-q', archivePath, '-d', destination];
+    if (mode === 'fail' && entries.some((entry) => !entry.endsWith('/') && fs.existsSync(path.join(destination, entry)))) {
+      throw new Error('Archive contains a file that already exists.');
+    }
+    const unzipArgs = [mode === 'skip' ? '-n' : '-o', '-q', archivePath, '-d', destination];
     const result = process.platform === 'win32'
-      ? spawnSync('powershell.exe', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath ${JSON.stringify(archivePath)} -DestinationPath ${JSON.stringify(destination)} ${mode === 'skip' ? '' : '-Force'}`], { encoding: 'utf8', windowsHide: true })
-      : spawnSync('unzip', unzipArgs, { encoding: 'utf8', windowsHide: true });
-    if (result.error && result.error.code === 'ENOENT') {
-      throw new Error(process.platform === 'win32' ? 'PowerShell Expand-Archive is required to extract zip files.' : 'unzip is required to extract zip files. Run: apt install -y unzip');
+      ? runArchiveTool(preferBsdTar(true) ? 'bsdtar' : 'tar.exe', [...(mode === 'skip' ? ['-k'] : []), '--no-same-owner', '--no-same-permissions', '-xf', archivePath, '-C', destination])
+      : runArchiveTool('unzip', unzipArgs);
+    if (!result) {
+      throw new Error(process.platform === 'win32' ? 'Windows tar.exe is required to extract ZIP files.' : 'unzip is required to extract zip files. Run: apt install -y unzip');
     }
     if (result.status !== 0) throw new Error(result.stderr || result.stdout || 'Failed to extract zip.');
     return;
@@ -196,15 +216,18 @@ function extractArchiveInto(archivePath, destination, options = {}) {
   const mode = ['replace', 'skip', 'fail'].includes(options.mode) ? options.mode : 'replace';
   const entries = archiveEntries(archivePath);
   for (const entry of entries) assertSafeArchiveEntry(entry, destination);
+  if (mode === 'fail' && entries.some((entry) => !entry.endsWith('/') && fs.existsSync(path.join(destination, entry)) && !fs.statSync(path.join(destination, entry)).isDirectory())) {
+    throw new Error('Archive contains a file that already exists.');
+  }
   if (['gzip', 'bzip2', 'xz', 'zstd'].includes(format)) {
     decompressSingleFile(archivePath, destination, format, { mode });
     return;
   }
 
-  const tarArgs = ['-xf', archivePath, '-C', destination];
+  const tarArgs = ['--no-same-owner', '--no-same-permissions', '-xf', archivePath, '-C', destination];
   // Must match the listing path above, or extraction silently fails on Windows.
   const tarCommand = format === 'tar' ? (preferBsdTar(true) ? 'bsdtar' : 'tar') : 'bsdtar';
-  if (mode === 'skip') tarArgs.unshift('-k');
+  if (mode === 'skip') tarArgs.unshift(tarCommand === 'tar' && process.platform !== 'win32' ? '--skip-old-files' : '-k');
   const result = runArchiveTool(tarCommand, tarArgs);
   if (!result) throw new Error(`${tarCommand} is required to extract this archive.`);
   if (result.status !== 0) throw new Error(result.stderr || result.stdout || 'Failed to extract archive.');
@@ -213,19 +236,17 @@ function extractArchiveInto(archivePath, destination, options = {}) {
 function zipEntries(archivePath) {
   if (!isZipFile(archivePath)) return [];
   if (process.platform === 'win32') {
-    const script = [
-      'Add-Type -AssemblyName System.IO.Compression.FileSystem;',
-      `$zip=[System.IO.Compression.ZipFile]::OpenRead(${JSON.stringify(archivePath)});`,
-      'try { $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }',
-    ].join(' ');
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', windowsHide: true });
-    if (result.error || result.status !== 0) return [];
-    return result.stdout.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+    const result = runArchiveTool(preferBsdTar(true) ? 'bsdtar' : 'tar.exe', ['-tf', archivePath]);
+    if (!result || result.status !== 0) throw new Error('Could not list ZIP archive with Windows tar.');
+    return result.stdout.split(/\r?\n/).filter(Boolean);
   }
-  const result = spawnSync('unzip', ['-Z1', archivePath], { encoding: 'utf8', windowsHide: true });
-  if (result.error && result.error.code === 'ENOENT') return [];
-  if (result.status !== 0) return [];
-  return result.stdout.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+  const result = runArchiveTool('unzip', ['-Z1', archivePath]);
+  if (!result) throw new Error('unzip is required to list ZIP files.');
+  if (result.status !== 0) {
+    if (/zipfile is empty|empty zipfile/i.test(`${result.stdout}\n${result.stderr}`)) return [];
+    throw new Error(result.stderr || result.stdout || 'Could not list ZIP archive.');
+  }
+  return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
 function zipCollisions(archivePath, destination) {
@@ -250,11 +271,14 @@ function findFile(root, wanted) {
 
 function copyDirectoryContents(source, destination) {
   fs.mkdirSync(destination, { recursive: true });
+  if (fs.realpathSync(destination) !== path.resolve(destination)) throw new Error('Copy destination contains a symlink.');
   for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
     const src = path.join(source, entry.name);
     const dst = path.join(destination, entry.name);
+    assertSafeArchiveEntry(entry.name, destination);
     if (entry.isDirectory()) copyDirectoryContents(src, dst);
-    else fs.copyFileSync(src, dst);
+    else if (entry.isFile()) fs.copyFileSync(src, dst);
+    else throw new Error(`Cannot copy archive link or special file: ${entry.name}`);
   }
 }
 

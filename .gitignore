@@ -2,6 +2,8 @@ node_modules/
 __pycache__/
 data/
 .env
+.nexuspanel-update.lock
+.nexuspanel-data/
 backups/
 backupfolder/
 servers/

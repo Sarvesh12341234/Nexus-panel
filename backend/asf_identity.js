@@ -2,10 +2,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { externalDataRoot, serversRoot } = require('./paths');
-const { bundledJavaBinary } = require('./java_runtime');
-
 const identityRoot = path.join(externalDataRoot, 'asf', 'identities');
 const cache = new Map();
+const ACL_VERSION = 3;
 
 function run(command, args, timeout = 30000) {
   return spawnSync(command, args, { encoding: 'utf8', timeout });
@@ -76,10 +75,10 @@ function removeAclEntry(name, targets) {
 function directoryTree(root) {
   const directories = [root];
   const executables = [];
+  const hardLinks = new Map();
   const runtimeRoot = path.join(root, 'runtime');
-  const queue = [root];
-  while (queue.length) {
-    const current = queue.shift();
+  for (let index = 0; index < directories.length; index += 1) {
+    const current = directories[index];
     let entries = [];
     try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
     for (const entry of entries) {
@@ -87,10 +86,16 @@ function directoryTree(root) {
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         directories.push(child);
-        queue.push(child);
-      } else {
+      } else if (entry.isFile()) {
         try {
-          const mode = fs.statSync(child).mode;
+          const stat = fs.statSync(child);
+          const mode = stat.mode;
+          if (stat.nlink > 1) {
+            const key = `${stat.dev}:${stat.ino}`;
+            const record = hardLinks.get(key) || { count: 0, links: stat.nlink, path: child };
+            record.count += 1;
+            hardLinks.set(key, record);
+          }
           const ownerExecutable = (mode & 0o100) !== 0;
           // Windows and some mounted filesystems do not preserve POSIX mode
           // bits. Runtime launchers are still executables by location and
@@ -105,7 +110,7 @@ function directoryTree(root) {
       }
     }
   }
-  return { directories, executables };
+  return { directories, executables, externalHardLink: [...hardLinks.values()].find((record) => record.count !== record.links)?.path };
 }
 
 function pathAncestors(target, stopAt = '/') {
@@ -133,7 +138,10 @@ function traversalPaths(targets, protectedRoot = '') {
 }
 
 function grantTraversal(name, targets, protectedRoot = '') {
-  const unique = traversalPaths(targets, protectedRoot);
+  const unique = traversalPaths(targets, protectedRoot).filter((entry) => {
+    try { return (fs.statSync(entry).mode & 0o001) === 0; }
+    catch { return false; }
+  });
   if (!unique.length) return { ok: true };
   const result = run('setfacl', ['-m', `u:${name}:--x`, '--', ...unique], 20000);
   return result.status === 0
@@ -144,7 +152,7 @@ function grantTraversal(name, targets, protectedRoot = '') {
 function javaRuntimeExecutables(serverRoot) {
   const result = [];
   const runtimeRoot = path.join(serverRoot, 'runtime');
-  if (!fs.existsSync(runtimeRoot)) return result;
+  if (!fs.lstatSync(runtimeRoot, { throwIfNoEntry: false })?.isDirectory()) return result;
   const queue = [runtimeRoot];
   while (queue.length) {
     const current = queue.shift();
@@ -155,7 +163,7 @@ function javaRuntimeExecutables(serverRoot) {
       if (entry.isSymbolicLink()) {
         try {
           const real = fs.realpathSync(child);
-          if (real.startsWith(`${runtimeRoot}${path.sep}`) && fs.statSync(real).isFile()) result.push(child, real);
+          if (real.startsWith(`${runtimeRoot}${path.sep}`) && fs.statSync(real).isFile()) result.push(real);
         } catch {}
         continue;
       }
@@ -232,11 +240,13 @@ function serverTreeAccessFindArgs(serverRoot) {
 
 function applyAcl(name, serverRoot, nativeBinary = '', extraExecutables = []) {
   const javaExecutables = javaRuntimeExecutables(serverRoot);
-  const executableInputs = [...new Set([...extraExecutables, ...javaExecutables].filter(Boolean))];
-  const traversal = grantTraversal(name, [serversRoot, serverRoot, nativeBinary, ...executableInputs], serverRoot);
+  const traversal = grantTraversal(name, [serversRoot, serverRoot, nativeBinary && path.dirname(nativeBinary)], serverRoot);
   if (!traversal.ok) return traversal;
 
   const tree = directoryTree(serverRoot);
+  if (tree.externalHardLink) return { ok: false, reason: 'external-hard-link', path: tree.externalHardLink };
+  const cleanup = run('setfacl', ['-R', '-P', '-b', '--', serverRoot], 120000);
+  if (cleanup.status !== 0) return { ok: false, reason: 'acl-cleanup-failed', error: String(cleanup.stderr || cleanup.stdout || '').trim().slice(0, 800) };
   const access = run('setfacl', [
     '-R', '-P', '-m', `u:${name}:rw-,g::---,o::---,m::rwx`, '--', serverRoot,
   ], 120000);
@@ -248,7 +258,7 @@ function applyAcl(name, serverRoot, nativeBinary = '', extraExecutables = []) {
   for (let index = 0; index < directories.length; index += 100) {
     const batch = directories.slice(index, index + 100);
     const directoryAcl = run('setfacl', [
-      '-m', `u:${name}:rwx,g::---,o::---,m::rwx,d:u:${name}:rwx,d:g::---,d:o::---,d:m::rwx`,
+      '-k', '-m', `u:${name}:rwx,g::---,o::---,m::rwx,d:u:${name}:rwx,d:g::---,d:o::---,d:m::rwx`,
       '--', ...batch,
     ], 120000);
     if (directoryAcl.status !== 0) {
@@ -256,7 +266,13 @@ function applyAcl(name, serverRoot, nativeBinary = '', extraExecutables = []) {
     }
   }
 
-  const executablePaths = [...new Set([...tree.executables, ...executableInputs])];
+  const executablePaths = [...new Set([...tree.executables, ...javaExecutables, ...extraExecutables])]
+    .filter((file) => {
+      try {
+        return file.startsWith(`${serverRoot}${path.sep}`) && fs.realpathSync(file) === file
+          && fs.statSync(file).isFile();
+      } catch { return false; }
+    });
   for (let index = 0; index < executablePaths.length; index += 100) {
     const batch = executablePaths.slice(index, index + 100);
     for (const executable of batch) {
@@ -271,21 +287,8 @@ function applyAcl(name, serverRoot, nativeBinary = '', extraExecutables = []) {
     }
   }
 
-  const resolvedBinaries = [nativeBinary, ...javaExecutables].filter(Boolean).flatMap((entry) => {
-    try { return [entry, fs.realpathSync(entry)]; } catch { return [entry]; }
-  });
-  const paths = [
-    externalDataRoot,
-    path.join(externalDataRoot, 'asf'),
-    path.dirname(nativeBinary || serverRoot),
-    ...resolvedBinaries,
-  ].filter((entry, index, values) => values.indexOf(entry) === index && fs.existsSync(entry));
-
-  const finalTraversal = grantTraversal(name, [serversRoot, serverRoot, nativeBinary, ...paths], serverRoot);
-  if (!finalTraversal.ok) return finalTraversal;
-
-  if (paths.length) {
-    const binaryAcl = run('setfacl', ['-m', `u:${name}:r-x`, '--', ...paths], 10000);
+  if (nativeBinary) {
+    const binaryAcl = run('setfacl', ['-m', `u:${name}:r-x`, '--', nativeBinary], 10000);
     if (binaryAcl.status !== 0) {
       return { ok: false, reason: 'runtime-acl-failed', error: String(binaryAcl.stderr || binaryAcl.stdout || '').trim().slice(0, 800) };
     }
@@ -330,7 +333,13 @@ function grantWritableRuntimePaths(name, profile) {
     profile.envTemp && path.join(profile.envTemp, 'natives'),
   ].filter((entry, index, values) => entry && values.indexOf(entry) === index);
   if (!targets.length) return { ok: true };
-  for (const target of targets) fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  for (const target of targets) {
+    if (!target.startsWith(`${profile.serverRoot}${path.sep}`)
+        || !fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()
+        || fs.realpathSync(target) !== target) {
+      return { ok: false, reason: 'runtime-path-outside-storage', path: target };
+    }
+  }
   const result = run('setfacl', [
     '-m', `u:${name}:rwx,g::---,o::---,m::rwx,d:u:${name}:rwx,d:g::---,d:o::---,d:m::rwx`,
     '--', ...targets,
@@ -347,7 +356,14 @@ function ensureServerIdentity(profile, nativeBinary = '') {
   if (!commandAvailable('setfacl')) return { available: false, reason: 'setfacl-missing' };
   const serverRoot = path.resolve(profile.serverRoot || '');
   const relative = path.relative(path.resolve(serversRoot), serverRoot);
-  if (!serverRoot || relative.startsWith('..') || path.isAbsolute(relative)) return { available: false, reason: 'server-root-outside-storage' };
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    return { available: false, reason: 'server-root-outside-storage' };
+  }
+  try {
+    if (fs.realpathSync(serverRoot) !== serverRoot) return { available: false, reason: 'server-root-outside-storage' };
+  } catch (error) {
+    return { available: false, reason: 'server-root-unavailable', error: error.code || error.message };
+  }
 
   const name = identityName(profile.serverId);
   const extraExecutables = launchExecutables(profile, nativeBinary);
@@ -357,15 +373,6 @@ function ensureServerIdentity(profile, nativeBinary = '') {
   if (cached && cached.expiresAt > Date.now() && accountUid(name)) {
     const runtimeAccess = grantWritableRuntimePaths(name, profile);
     if (!runtimeAccess.ok) return { available: false, ...runtimeAccess, name, uid: accountUid(name) };
-    const javaBinary = bundledJavaBinary(serverRoot);
-    if (javaBinary && commandAvailable('runuser')) {
-      const javaExec = run('runuser', ['-u', name, '--', javaBinary, '-version'], 10000);
-      if (javaExec.status !== 0) {
-        cache.delete(cacheKey);
-        return { available: false, reason: 'identity-java-exec-failed', name, uid: accountUid(name),
-          error: String(javaExec.stderr || javaExec.stdout || '').trim().slice(0, 800) };
-      }
-    }
     const verification = verifyIdentity(name, serverRoot, nativeBinary, extraExecutables);
     if (!verification.ok) {
       cache.delete(cacheKey);
@@ -386,7 +393,8 @@ function ensureServerIdentity(profile, nativeBinary = '') {
   const markerPath = path.join(identityRoot, `${Number(profile.serverId)}.json`);
   let marker = null;
   try { marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')); } catch {}
-  const markerCurrent = marker?.name === name && marker?.serverRoot === serverRoot && marker?.nativeBinary === nativeBinary && marker?.execFingerprint === execFingerprint;
+  const markerCurrent = marker?.aclVersion === ACL_VERSION && marker.name === name && marker.serverRoot === serverRoot
+    && marker.nativeBinary === nativeBinary && marker.execFingerprint === execFingerprint;
 
   let acl = { ok: true, directories: Number(marker?.directories || 0) };
   let verification = markerCurrent ? verifyIdentity(name, serverRoot, nativeBinary, extraExecutables) : { ok: false };
@@ -399,14 +407,6 @@ function ensureServerIdentity(profile, nativeBinary = '') {
   const runtimeAccess = grantWritableRuntimePaths(name, profile);
   if (!runtimeAccess.ok) return { available: false, ...runtimeAccess, name, uid: accountUid(name) };
 
-  const javaBinary = bundledJavaBinary(serverRoot);
-  if (javaBinary && commandAvailable('runuser')) {
-    const javaExec = run('runuser', ['-u', name, '--', javaBinary, '-version'], 10000);
-    if (javaExec.status !== 0) {
-      return { available: false, reason: 'identity-java-exec-failed', name, uid: accountUid(name), error: String(javaExec.stderr || javaExec.stdout || '').trim().slice(0, 800) };
-    }
-  }
-
   const value = {
     available: true,
     name,
@@ -417,7 +417,7 @@ function ensureServerIdentity(profile, nativeBinary = '') {
     aclDirectories: acl.directories,
     verification: verification.verification,
   };
-  fs.writeFileSync(markerPath, JSON.stringify({ ...value, serverRoot, nativeBinary, execFingerprint, updatedAt: Date.now() }, null, 2), { mode: 0o640 });
+  fs.writeFileSync(markerPath, JSON.stringify({ ...value, aclVersion: ACL_VERSION, serverRoot, nativeBinary, execFingerprint, updatedAt: Date.now() }, null, 2), { mode: 0o640 });
   cache.set(cacheKey, { value, expiresAt: Date.now() + 10 * 60 * 1000 });
   return value;
 }
@@ -444,7 +444,10 @@ function removeServerIdentity(serverId) {
   if (marker?.name !== name || Number(marker?.uid) !== accountUid(name)) {
     return { removed: false, reason: 'identity-marker-mismatch' };
   }
-  removeAclEntry(name, [serversRoot, marker.nativeBinary, marker.nativeBinary && path.dirname(marker.nativeBinary)]);
+  removeAclEntry(name, [
+    ...traversalPaths([serversRoot, marker.nativeBinary && path.dirname(marker.nativeBinary)], marker.serverRoot),
+    marker.nativeBinary,
+  ]);
   const removed = run('userdel', [name], 10000);
   if (removed.status !== 0 && accountUid(name)) {
     return { removed: false, reason: 'account-delete-failed', error: String(removed.stderr || removed.stdout || '').trim().slice(0, 800) };

@@ -1,12 +1,12 @@
 const express = require('express');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
-const dns = require('node:dns').promises;
+const { validatePublicBackupUrl, requestPublicBackup } = require('./public_backup_transfer');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { Readable } = require('node:stream');
+const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createZip } = require('./archive');
@@ -21,10 +21,10 @@ const { applyTweaks, optimizerStatus, planCommands } = require('./optimizer');
 const { assertInside, backupsRoot, displayPath, ensureServerDirs, findServerRoot, migrateLegacyBackups, pluginTarget, serverPath, serversRoot, softwareRoot } = require('./paths');
 const { clearSoftwareVersionCache, defaultSoftware, findSoftware, installedJavaMajor, pluginKindForFile, requiredJavaMajorForMinecraftVersion, resolveDownload, softwareCatalog, softwareVersions } = require('./software');
 const { builtinTemplates, findTemplate, nexuExample, normalizeNexuTemplate } = require('./templates');
-const { kernelStatus, nativeStatus, profileForServer, writeProfile } = require('./asf');
+const { kernelStatus, nativeStatus, profileForServer, wrapCommand, writeProfile } = require('./asf');
 const { removeServerIdentity } = require('./asf_identity');
-const { appendLog, beginLiveServerFileOperation, beginServerFileOperation, consoleLogs, killServer, restartServer, runtimeDetails, runtimeStatus, sendCommand, setExitHandler, startServer, stopServer, subscribeConsole } = require('./runtime');
-const { archiveCollisions, archiveEntries, archiveFormat, copyDirectoryContents, extractArchive, extractArchiveInto, findFile, isZipFile } = require('./zip_utils');
+const { appendLog, beginExclusiveServerFileOperation, beginLiveServerFileOperation, beginServerFileOperation, consoleLogs, ensureRuntimeEnvironment, killServer, restartServer, runtimeDetails, runtimeStatus, runtimeStatusSnapshot, sendCommand, setExitHandler, startServer, stopServer, subscribeConsole } = require('./runtime');
+const { archiveCollisions, archiveEntries, archiveFormat, assertSafeArchiveEntry, copyDirectoryContents, extractArchive, extractArchiveInto, findFile, isZipFile } = require('./zip_utils');
 const { hostCpuCount, hostCpuPercent, hostMemoryStats } = require('./system_info');
 const { processTreeMetrics } = require('./process_metrics');
 const { parseJavaStartupFlags } = require('./startup_flags');
@@ -63,6 +63,7 @@ const {
   hasPermission,
   normalizePermissionKeys,
   passwordPolicyError,
+  parseCookies,
   permissionKeysForUser,
   permissions,
   publicUser,
@@ -88,7 +89,6 @@ const fileSortCollator = new Intl.Collator(undefined, { numeric: true, sensitivi
 const wakeWatchers = new Map();
 const wakeStarting = new Set();
 const tunnelProcesses = new Map();
-const passwordResetRequests = new Map();
 const keyedOperations = new Map();
 const repairJobs = new Map();
 const fileOperationJobs = new Map();
@@ -150,12 +150,6 @@ app.use('/api', (req, res, next) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
   const securityError = requestSecurityError(req);
   if (securityError) return res.status(403).json({ error: securityError });
-  // Tebex webhook: authenticated by its own HMAC signature over the raw body,
-  // not by session/CSRF. Tebex's servers cannot send our custom header.
-  if (/^\/tebex\/webhook\//.test(req.path)) return next();
-  if (req.headers['x-nexuspanel-request'] !== '1') return res.status(403).json({ error: 'Request verification failed.' });
-  const fetchSite = String(req.headers['sec-fetch-site'] || '');
-  if (fetchSite && !['same-origin', 'same-site', 'none'].includes(fetchSite)) return res.status(403).json({ error: 'Cross-site request blocked.' });
   return next();
 });
 app.use((req, res, next) => {
@@ -205,7 +199,7 @@ function ensureSetupToken() {
 function validSetupToken(candidate) {
   const expected = ensureSetupToken();
   const provided = String(candidate || '');
-  if (!expected || provided.length !== expected.length) return false;
+  if (!expected || !/^[A-Za-z0-9_-]{43}$/.test(provided)) return false;
   return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
 }
 
@@ -344,7 +338,7 @@ function panelSettingsPayload(user = null) {
     configuredTag = defaultTag;
     setSettingValue('update_target_tag', configuredTag);
   }
-  const asfNative = nativeStatus({ build: process.platform === 'linux' });
+  const asfNative = nativeStatus({ build: false });
   return {
     version: PANEL_VERSION,
     timeZone: user ? getUserTimezone(user.id) : 'UTC',
@@ -785,8 +779,15 @@ function contentDisposition(fileName) {
 }
 
 async function streamDownload(req, res, absolutePath, fileName) {
-  const stats = await fs.promises.stat(absolutePath).catch(() => null);
-  if (!stats || !stats.isFile()) return res.status(404).json({ error: 'Download file not found.' });
+  const stats = await fs.promises.lstat(absolutePath).catch(() => null);
+  if (!stats?.isFile() || stats.nlink !== 1 || await fs.promises.realpath(absolutePath).catch(() => '') !== path.resolve(absolutePath)) {
+    return res.status(404).json({ error: 'Download file not found.' });
+  }
+  const stream = async (options = {}) => {
+    const file = fs.createReadStream(absolutePath, { flags: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0), highWaterMark: 1024 * 1024, ...options });
+    try { await pipeline(file, res); }
+    catch (error) { if (!res.destroyed) throw error; }
+  };
 
   const accelPrefix = process.env.NEXUSPANEL_X_ACCEL_PREFIX;
   const accelRoot = process.env.NEXUSPANEL_X_ACCEL_ROOT;
@@ -810,7 +811,7 @@ async function streamDownload(req, res, absolutePath, fileName) {
 
   if (!rangeHeader) {
     res.setHeader('Content-Length', size);
-    return fs.createReadStream(absolutePath, { highWaterMark: 1024 * 1024 }).pipe(res);
+    return stream();
   }
 
   const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
@@ -843,7 +844,7 @@ async function streamDownload(req, res, absolutePath, fileName) {
   res.status(206);
   res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
   res.setHeader('Content-Length', end - start + 1);
-  return fs.createReadStream(absolutePath, { start, end, highWaterMark: 1024 * 1024 }).pipe(res);
+  return stream({ start, end });
 }
 
 function sha256Hex(buffer) {
@@ -862,9 +863,13 @@ async function fileSha256Hex(filePath) {
 }
 
 function runShellCommand(command, cwd, onOutput) {
+  const shell = shellForPlatform(command);
+  return runCommand(shell.command, shell.args, { cwd, env: commandEnv(), windowsHide: true }, onOutput);
+}
+
+function runCommand(command, args, options, onOutput) {
   return new Promise((resolve, reject) => {
-    const shell = shellForPlatform(command);
-    const child = spawn(shell.command, shell.args, { cwd, env: commandEnv(), windowsHide: true });
+    const child = spawn(command, args, options);
     let output = '';
     child.stdout.on('data', (chunk) => {
       output = `${output}${chunk}`.slice(-4000);
@@ -1267,60 +1272,6 @@ function tokenHash(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
-function isPrivateAddress(address) {
-  const value = String(address || '').toLowerCase();
-  if (net.isIPv4(value)) {
-    const [a, b] = value.split('.').map(Number);
-    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  if (net.isIPv6(value)) {
-    return value === '::1' || value === '::' || value.startsWith('fc') || value.startsWith('fd')
-      || value.startsWith('fe8') || value.startsWith('fe9') || value.startsWith('fea') || value.startsWith('feb');
-  }
-  return true;
-}
-
-async function validatePublicBackupUrl(value) {
-  let url;
-  try {
-    url = new URL(String(value || ''));
-  } catch {
-    throw new Error('Enter a valid public backup URL.');
-  }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-    throw new Error('Only public HTTP or HTTPS backup URLs are allowed.');
-  }
-  if (!url.pathname.includes('/api/public/backups/')) {
-    throw new Error('This is not a NexusPanel public backup URL.');
-  }
-  const addresses = await dns.lookup(url.hostname, { all: true, verbatim: true });
-  if (!addresses.length || addresses.some((entry) => isPrivateAddress(entry.address))) {
-    throw new Error('Backup imports cannot connect to local or private network addresses.');
-  }
-  // DNS-rebinding defense: pin the validated address so the subsequent fetch
-  // cannot be re-resolved to a private IP between the check and the request.
-  url.__pinnedAddress = addresses[0].address;
-  return url;
-}
-
-/**
- * Fetch a URL whose hostname was already validated, connecting to the pinned
- * IP address instead of re-resolving DNS. This closes the TOCTOU window where
- * an attacker flips the record to 127.0.0.1 between validation and fetch.
- */
-async function fetchPinned(url, options = {}) {
-  const pinned = url.__pinnedAddress;
-  if (!pinned) return fetch(url, options);
-  const family = net.isIPv6(pinned) ? 6 : 4;
-  const literal = family === 6 ? `[${pinned}]` : pinned;
-  const pinnedUrl = new URL(url.toString());
-  pinnedUrl.hostname = literal;
-  // The URL carries the validated IP, the Host header keeps the virtual host
-  // so CDNs and TLS SNI still match.
-  return fetch(pinnedUrl, { ...options, headers: { ...(options.headers || {}), Host: url.host } });
-}
-
 function ensureBackupShareCode(server, body = {}) {
   const ttl = durationMs(body, 60, 24 * 60);
   const existing = db.prepare('SELECT * FROM backup_share_codes WHERE server_id = ?').get(server.id);
@@ -1446,25 +1397,20 @@ async function runHealthCheck(force = false) {
     }
   }
 
+  let systemJavaMajor;
   for (const server of servers) {
     const software = findSoftware(server.software_key) || defaultSoftware(server.type);
     if (!software || software.edition !== 'java') continue;
     const requiredMajor = requiredJavaMajorForMinecraftVersion(server.software_version || 'latest');
     const root = server.server_path || serverPath(server.id, server.name);
     const bundled = bundledJavaBinary(root, requiredMajor);
-    const java = bundled ? spawnSync(bundled, ['-version'], { encoding: 'utf8', windowsHide: true })
-      : spawnSync('java', ['-version'], { encoding: 'utf8', windowsHide: true });
-    const systemMajor = bundled ? requiredMajor : installedJavaMajor();
-    const javaWorks = !java.error && java.status === 0 && systemMajor >= requiredMajor;
-    const source = bundled ? `Bundled Java responds (${displayPath(bundled)})` : `System Java ${systemMajor || 'not found'}`;
-    const detail = java.error
-      ? java.error.message
-      : java.status !== 0
-        ? String(java.stderr || java.stdout || `exit ${java.status}`).trim()
-        : systemMajor < requiredMajor
-          ? `Java ${requiredMajor}+ is required; found Java ${systemMajor || 'none'}.`
-          : `${source}; Java ${requiredMajor}+ is compatible.`;
-    add(`${server.name} Java runtime`, javaWorks, detail);
+    if (bundled) {
+      add(`${server.name} Java runtime`, true, `Bundled Java found at ${displayPath(bundled)}. Execution is checked when ASF starts the server.`);
+      continue;
+    }
+    systemJavaMajor ??= installedJavaMajor();
+    add(`${server.name} Java runtime`, systemJavaMajor >= requiredMajor,
+      `Java ${requiredMajor}+ required. System Java: ${systemJavaMajor || 'not found'}.`);
   }
 
   const okCount = checks.filter((check) => check.ok).length;
@@ -1480,9 +1426,11 @@ async function runHealthCheck(force = false) {
 }
 
 function visibleServerDatabaseRows(user) {
-  return user?.role === 'owner'
-    ? db.prepare('SELECT * FROM servers ORDER BY created_at DESC').all()
-    : db.prepare('SELECT * FROM servers WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY created_at DESC').all(user?.id || 0);
+  if (!user) return [];
+  if (user.role === 'owner') return db.prepare('SELECT * FROM servers ORDER BY created_at DESC').all();
+  return isHostEdition()
+    ? db.prepare('SELECT * FROM servers WHERE owner_user_id = ? ORDER BY created_at DESC').all(user.id)
+    : db.prepare('SELECT * FROM servers WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY created_at DESC').all(user.id);
 }
 
 function throttleKey(scope, value) {
@@ -1492,7 +1440,7 @@ function throttleKey(scope, value) {
 function throttleState(key) {
   const row = db.prepare('SELECT * FROM auth_throttle WHERE key = ?').get(key);
   if (!row) return { failures: 0, window_started_at: 0, blocked_until: 0 };
-  if (Date.now() - Number(row.window_started_at || 0) > 15 * 60 * 1000) {
+  if (Number(row.blocked_until || 0) <= Date.now() && Date.now() - Number(row.updated_at || row.window_started_at || 0) > 15 * 60 * 1000) {
     db.prepare('DELETE FROM auth_throttle WHERE key = ?').run(key);
     return { failures: 0, window_started_at: 0, blocked_until: 0 };
   }
@@ -1532,16 +1480,12 @@ function serverRows(user, req = null) {
 function canUseServer(user, server) {
   if (!user || !server) return false;
   if (user.role === 'owner') return true;
-  if (!server.owner_user_id) return true;
+  if (!server.owner_user_id) return !isHostEdition();
   return Number(server.owner_user_id) === Number(user.id);
 }
 
 function canOwnServerShare(user, server) {
-  if (!user || !server) return false;
-  if (user.role === 'owner') return true;
-  if (!isHostEdition()) return canUseServer(user, server);
-  if (!server.owner_user_id) return true;
-  return Number(server.owner_user_id) === Number(user.id);
+  return canUseServer(user, server);
 }
 
 function resolveServerOwnerUserId(req, requestedValue, fallback = null) {
@@ -1556,9 +1500,9 @@ function resolveServerOwnerUserId(req, requestedValue, fallback = null) {
 }
 
 function isHostApiAuthorized(req) {
-  if (ownerOnly(req)) return true;
   const auth = String(req.headers.authorization || '');
-  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : String(req.headers['x-nexuspanel-token'] || '').trim();
+  const token = /^Bearer\s+/i.test(auth) ? auth.replace(/^Bearer\s+/i, '').trim() : String(req.headers['x-nexuspanel-token'] || '').trim();
+  if (!auth && !token) return ownerOnly(req);
   const expected = reqOwnerSafeHostToken();
   const tokenBuffer = Buffer.from(token);
   const expectedBuffer = Buffer.from(expected);
@@ -1648,15 +1592,16 @@ function getServerOr404(id, user = null) {
 
 function safeServerFile(server, relative = '') {
   const root = ensureServerDirs({ ...server, server_path: server.server_path || serverPath(server.id, server.name) });
-  const cleaned = String(relative || '').replaceAll('\\', '/').replace(/^\/+/, '');
+  const cleaned = String(relative || '').replaceAll('\\', '/').split('/').filter(Boolean).join('/');
   assertUserEditableServerPath(cleaned);
   const rootStats = fs.lstatSync(root, { throwIfNoEntry: false });
-  if (rootStats?.isSymbolicLink()) throw new Error('Server root symlinks are blocked.');
+  if (rootStats?.isSymbolicLink() || fs.realpathSync(root) !== root) throw new Error('Server root symlinks are blocked.');
   let cursor = root;
   for (const part of cleaned.split('/').filter(Boolean)) {
     cursor = assertInside(root, path.join(cursor, part));
     const stats = fs.lstatSync(cursor, { throwIfNoEntry: false });
     if (stats?.isSymbolicLink()) throw new Error('Symlinks are blocked in the server file manager.');
+    if (stats && !stats.isDirectory() && (!stats.isFile() || stats.nlink > 1)) throw new Error('Linked or special files are blocked in the server file manager.');
   }
   return {
     root,
@@ -1749,6 +1694,12 @@ function assertUserEditableServerPath(relative = '') {
   const lower = cleaned.toLowerCase();
   const parts = lower.split('/').filter(Boolean);
   if (!cleaned) return;
+  if (parts.some((part) => part.endsWith('.uploading'))) throw new Error('NexusPanel upload temporary paths are protected.');
+  if (parts.includes('..') || parts.includes('.')) throw new Error('Relative path components are blocked.');
+  if (process.platform === 'win32' && parts.some((part) => /[:<>"|?*\u0000-\u001f]|[. ]$/.test(part)
+      || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) {
+    throw new Error('Invalid Windows file path.');
+  }
   if (parts[0] === 'runtime') throw new Error('NexusPanel runtime files are protected.');
   if (parts.some((part) => part === '.nexus-server.json' || part === '.nexus-mark.json' || part === '.nexuspanel' || part === '.nexus-mark')) {
     throw new Error('NexusPanel metadata files are protected. Resource limits are enforced from the database, not editable server files.');
@@ -1884,6 +1835,15 @@ function uploadedRangeBytes(ranges) {
 
 function uploadSession(serverId, relativePath) {
   return db.prepare('SELECT * FROM upload_sessions WHERE server_id = ? AND relative_path = ?').get(serverId, relativePath);
+}
+
+function uploadPartialPath(target) {
+  const partialPath = `${target.absolute}.uploading`;
+  const stat = fs.lstatSync(partialPath, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(partialPath) !== partialPath)) {
+    throw new Error('Upload temporary path must be a regular, unlinked file.');
+  }
+  return partialPath;
 }
 
 function upsertUploadSession(serverId, relativePath, size, uploadedBytes, status = 'active', message = '', chunks = null, sha256 = '') {
@@ -2529,7 +2489,7 @@ async function createServerBackupUnlocked(server, reason = 'manual', onProgress 
   const archiveName = `${serverName}-backup-${reason}-${backupTimestamp(now, timeZone)}.zip`;
   const archivePath = path.join(backupsDir, archiveName);
 
-  const excludedTopLevel = new Set(['archives', 'backup', 'backups', 'backupfolder', 'software', 'runtime']);
+  const excludedTopLevel = new Set(['archives', 'backup', 'backups', 'backupfolder', 'software', 'runtime', '.asf-tmp']);
   const entries = (await fs.promises.readdir(root, { withFileTypes: true }))
     .filter((entry) => !excludedTopLevel.has(entry.name.toLowerCase()))
     .filter((entry) => !entry.isFile() || !entry.name.toLowerCase().endsWith('.zip'))
@@ -2788,12 +2748,20 @@ function executableCandidates(server, software) {
   const preferred = [
     path.join(root, 'software', software.executable),
     path.join(root, software.executable),
-    findFile(root, software.executable),
   ].filter(Boolean);
   const stored = server.executable_path && path.basename(server.executable_path) === software.executable
     ? [server.executable_path]
     : [];
-  return [...preferred, ...stored].filter(Boolean);
+  const valid = (candidate) => {
+    try {
+      const absolute = assertInside(root, candidate);
+      return fs.lstatSync(absolute).isFile() && fs.realpathSync(absolute) === absolute;
+    } catch { return false; }
+  };
+  const direct = [...new Set([...preferred, ...stored])].filter(valid);
+  if (direct.length) return direct;
+  const recovered = findFile(root, software.executable);
+  return recovered && valid(recovered) ? [recovered] : [];
 }
 
 function preferredExecutablePath(server, software) {
@@ -3174,10 +3142,7 @@ async function inspectVpsRepairReadiness(server, root) {
     const permissionAudit = auditPermissions(root);
     const permissionProblems = permissionAudit.inaccessible.length > 0 || !permissionAudit.writableRoot;
     if (permissionProblems) {
-      const repaired = repairPermissions(root, {
-        owner: process.platform === 'win32' ? null : os.userInfo().username,
-        dryRun: false,
-      });
+      const repaired = repairPermissions(root);
       actions.push(`Permission auditor repaired server-root access: ${repaired.auditBefore.inaccessible.length} inaccessible path(s) before, ${repaired.auditAfter.inaccessible.length} after.`);
       if (!repaired.ok) warnings.push(`Permission repair completed with remaining access issues: ${repaired.auditAfter.inaccessible.length} path(s).`);
     } else {
@@ -3709,39 +3674,89 @@ async function restoreBackupFileIntoServer(server, sourceServerId, backupName) {
   if (!stats || !stats.isFile()) throw new Error('Backup file not found.');
 
   const root = ensureServerDirs({ ...server, server_path: server.server_path || serverPath(server.id, server.name) });
-  const protectedNames = new Set(['software', 'runtime']);
-  const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    if (protectedNames.has(entry.name)) continue;
-    await fs.promises.rm(assertInside(root, path.join(root, entry.name)), { recursive: true, force: true });
+  const release = beginExclusiveServerFileOperation(server.id);
+  let staging;
+  let preserveRecovery = false;
+  try {
+    staging = await fs.promises.mkdtemp(path.join(serversRoot, '.restore-'));
+    const restored = path.join(staging, 'restored');
+    const previous = path.join(staging, 'previous');
+    await fs.promises.mkdir(restored);
+    await fs.promises.mkdir(previous);
+    await runCommand(process.execPath, [path.join(__dirname, 'file_operation_worker.js')], {
+      cwd: staging,
+      env: { ...process.env, NEXUSPANEL_WORKER_ARCHIVES: JSON.stringify([backupPath]), NEXUSPANEL_WORKER_DESTINATION: restored, NEXUSPANEL_WORKER_MODE: 'fail' },
+      windowsHide: true,
+    });
+    const protectedNames = new Set(['software', 'runtime', '.nexus-server.json', '.nexus-mark.json', '.asf-tmp']);
+    const incoming = (await fs.promises.readdir(restored)).filter((entry) => !protectedNames.has(entry.toLowerCase()));
+    if (!incoming.length) throw new Error('Backup contains no server data to restore.');
+    const saved = [];
+    const promoted = [];
+    try {
+      for (const entry of fs.readdirSync(root)) {
+        if (protectedNames.has(entry.toLowerCase())) continue;
+        fs.renameSync(path.join(root, entry), path.join(previous, entry));
+        saved.push(entry);
+      }
+      for (const entry of incoming) {
+        fs.renameSync(path.join(restored, entry), path.join(root, entry));
+        promoted.push(entry);
+      }
+    } catch (error) {
+      try {
+        for (const entry of promoted.reverse()) fs.renameSync(path.join(root, entry), path.join(restored, entry));
+        for (const entry of saved.reverse()) fs.renameSync(path.join(previous, entry), path.join(root, entry));
+      } catch (rollbackError) {
+        preserveRecovery = true;
+        console.error(`Backup restoration rollback requires recovery in ${staging}: ${rollbackError.message}`);
+      }
+      throw error;
+    }
+    invalidateJavaEula(server.id);
+  } finally {
+    try {
+      if (staging && !preserveRecovery) await fs.promises.rm(staging, { recursive: true, force: true });
+    } finally { release(); }
   }
-
-  extractArchiveInto(backupPath, root);
   appendLog(server.id, `[NexusPanel] Restored backup: ${name}`);
   return { restored: name };
 }
 
 async function downloadToFile(url, filePath, onProgress) {
-  const tmpPath = `${filePath}.download`;
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  if (await fs.promises.realpath(path.dirname(filePath)) !== path.dirname(path.resolve(filePath))) {
+    throw new Error('Download destination contains a symlink.');
+  }
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
-    await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+    const tmpPath = `${filePath}.${crypto.randomUUID()}.download`;
     try {
-      const response = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'NexusPanel/1.0' } });
+      const response = await fetch(url, {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'NexusPanel/1.0', 'Accept-Encoding': 'identity' },
+        signal: AbortSignal.timeout(15 * 60 * 1000),
+      });
       if (response.status === 404) throw new Error(`Download URL returned 404: ${url}`);
       if (!response.ok) throw new Error(`Download failed: ${response.status}`);
-      const total = Number(response.headers.get('content-length')) || 0;
-      const writer = fs.createWriteStream(tmpPath);
+      const encoding = response.headers.get('content-encoding');
+      const total = !encoding || encoding === 'identity' ? Number(response.headers.get('content-length')) || 0 : 0;
       let received = 0;
-      for await (const chunk of response.body) {
-        received += chunk.length;
-        if (!writer.write(chunk)) await new Promise((resolve) => writer.once('drain', resolve));
-        if (total) onProgress(Math.min(98, Math.round((received / total) * 100)));
-      }
-      await new Promise((resolve, reject) => writer.end((error) => (error ? reject(error) : resolve())));
+      let reported = -1;
+      const progress = new Transform({
+        transform(chunk, _encoding, callback) {
+          received += chunk.length;
+          const percent = total ? Math.min(98, Math.round((received / total) * 100)) : 0;
+          if (percent !== reported) {
+            reported = percent;
+            try { onProgress(percent); }
+            catch (error) { return callback(error); }
+          }
+          callback(null, chunk);
+        },
+      });
+      await pipeline(Readable.fromWeb(response.body), progress, fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 }));
       if (total && received !== total) throw new Error(`Download incomplete: ${received}/${total} bytes`);
-      await fs.promises.rm(filePath, { force: true }).catch(() => {});
       await fs.promises.rename(tmpPath, filePath);
       return;
     } catch (error) {
@@ -3842,7 +3857,8 @@ async function verifyJarDownload(filePath, softwareName) {
   }
 }
 
-async function installForgeServer(root, serverId, download, executablePath, onProgress) {
+async function installForgeServer(root, server, download, executablePath, onProgress) {
+  const runtime = ensureRuntimeEnvironment(root);
   const installerPath = path.join(root, 'runtime', download.fileName || `forge-${download.forgeVersion}-installer.jar`);
   await fs.promises.mkdir(path.dirname(installerPath), { recursive: true });
   const javaCommand = bundledJavaBinary(root, requiredJavaMajorForMinecraftVersion(download.version)) || 'java';
@@ -3850,19 +3866,28 @@ async function installForgeServer(root, serverId, download, executablePath, onPr
   await downloadToFile(download.url, installerPath, (progress) => onProgress(Math.max(25, Math.min(55, Math.round(25 + progress * 0.3))), `Downloading Forge installer ${download.forgeVersion}`));
   await verifyJarDownload(installerPath, 'Forge installer');
   onProgress(60, `Running Forge server installer ${download.forgeVersion}`);
-  await runShellCommand(`"${javaCommand}" -jar "${installerPath}" --installServer`, root, (chunk) => {
+  const installer = wrapCommand(javaCommand, [`-Djava.io.tmpdir=${runtime.temp}`, '-jar', installerPath, '--installServer'], {
+    ...profileForServer(server),
+    serverRoot: root,
+    envHome: runtime.home,
+    envTemp: runtime.temp,
+    envCache: runtime.cache,
+    envConfig: runtime.config,
+    launchCommand: javaCommand,
+  }, { installing: true });
+  await runCommand(installer.command, installer.args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] }, (chunk) => {
     onProgress(72, String(chunk).trim().slice(-180) || `Installing Forge ${download.forgeVersion}`);
   });
-  const argsPath = path.join(root, 'libraries', 'net', 'minecraftforge', 'forge', download.forgeVersion, process.platform === 'win32' ? 'win_args.txt' : 'unix_args.txt');
+  const argsPath = path.join(root, 'libraries', 'net', 'minecraftforge', 'forge', download.forgeVersion, 'unix_args.txt');
   const legacyJar = findFile(root, `forge-${download.forgeVersion}.jar`);
   if (!fs.existsSync(argsPath) && !legacyJar) throw new Error('Forge installer finished but no launch args or Forge jar was found.');
-  const script = process.platform === 'win32'
-    ? `@echo off\r\nset MEM=%ASF_MEMORY_MB%\r\nif "%MEM%"=="" set MEM=1024\r\n${fs.existsSync(argsPath) ? `"${javaCommand}" -Xmx%MEM%M @\"${argsPath}\" nogui` : `"${javaCommand}" -Xmx%MEM%M -jar \"${legacyJar}\" nogui`}\r\n`
-    : `#!/bin/sh\nMEM="${'${ASF_MEMORY_MB:-1024}'}"\n${fs.existsSync(argsPath) ? `exec "${javaCommand}" -Xmx"$MEM"M @"${argsPath}" nogui` : `exec "${javaCommand}" -Xmx"$MEM"M -jar "${legacyJar}" nogui`}\n`;
+  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  const launchArgs = fs.existsSync(argsPath) ? quote(`@${argsPath}`) : `-jar ${quote(legacyJar)}`;
+  const script = `#!/bin/sh\nMEM="${'${ASF_MEMORY_MB:-1024}'}"\nexec ${quote(javaCommand)} -Xmx"$MEM"M ${launchArgs} nogui\n`;
   await fs.promises.mkdir(path.dirname(executablePath), { recursive: true });
   await fs.promises.writeFile(executablePath, script, 'utf8');
-  if (process.platform !== 'win32') await fs.promises.chmod(executablePath, 0o755);
-  appendLog(serverId, `[NexusPanel] Forge server launcher ready: ${download.forgeVersion}.`);
+  await fs.promises.chmod(executablePath, 0o755);
+  appendLog(server.id, `[NexusPanel] Forge server launcher ready: ${download.forgeVersion}.`);
 }
 
 function commandWorks(command, args = ['--version']) {
@@ -4607,12 +4632,13 @@ app.get('/api/overview', (req, res) => {
   res.json(payload);
 });
 
-app.get('/api/live', requireAuth, (req, res) => {
+app.get('/api/live', requireAuth, asyncRoute(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  const snapshot = await runtimeStatusSnapshot();
   res.json({
     servers: visibleServerDatabaseRows(req.user).map((server) => ({
       id: server.id,
-      status: runtimeStatus(server.id),
+      status: runtimeStatus(server.id, snapshot),
       installStatus: server.install_status,
       installProgress: server.install_progress,
       installMessage: server.install_message,
@@ -4620,7 +4646,7 @@ app.get('/api/live', requireAuth, (req, res) => {
     })),
     updateStatus,
   });
-});
+}));
 
 app.get('/api/user/timezone', requireAuth, (req, res) => {
   try {
@@ -4665,6 +4691,9 @@ app.use('/api/servers/:id', (req, res, next) => {
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(Number(req.params.id));
   if (!server) return next();
   if (!canUseServer(req.user, server)) return res.status(403).json({ error: 'No permission for this server.' });
+  if (server.install_status === 'installing' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    return res.status(409).json({ error: 'Wait for the software installation to finish before making changes.' });
+  }
   next();
 });
 
@@ -4761,7 +4790,7 @@ app.post('/api/setup', asyncRoute(async (req, res) => {
     const user = createUser({ email, name, password, role: 'owner', accessLevel: 100 });
     finishInitialSetup();
     setSessionCookie(res, createSession(user.id, { userAgent: req.headers['user-agent'] || '', ip: clientIp(req) }), { secure: req.secure });
-    res.status(201).json({ ok: true, user: publicUser(user) });
+    res.status(201).json({ ok: true, user });
   } catch (error) {
     if (/UNIQUE constraint failed: users\.email/i.test(String(error.message))) {
       return res.status(409).json({ error: 'That email address is already registered.' });
@@ -4785,6 +4814,12 @@ app.post('/api/login', (req, res) => {
     recordLoginFailure(throttle.keys);
     return res.status(401).json({ error: 'Invalid email or password.' });
   }
+  if (user.role !== 'owner' && Number(user.expires_at || 0) > 0 && Number(user.expires_at) <= Date.now()) {
+    return res.status(403).json({ error: 'This account has expired.' });
+  }
+  if (isHostEdition() && user.role !== 'owner' && settingValue('host_maintenance_mode', '0') === '1') {
+    return res.status(503).json({ error: 'Host maintenance is active. Only the panel owner can sign in.' });
+  }
 
   clearLoginThrottle(throttle.keys);
   recordLoginEvent(req, user);
@@ -4794,17 +4829,23 @@ app.post('/api/login', (req, res) => {
 
 app.post('/api/password/forgot', asyncRoute(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
+  const emailError = emailPolicyError(email);
+  if (emailError) return res.status(400).json({ error: emailError });
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-  if (!email.includes('@')) return res.status(400).json({ error: 'Enter a valid email.' });
-  const requestKey = `${clientIp(req)}:${email}`;
-  const lastRequest = passwordResetRequests.get(requestKey) || 0;
-  if (Date.now() - lastRequest < 60 * 1000) {
+  const accountKey = throttleKey('reset-account', email);
+  const ipKey = throttleKey('reset-ip', clientIp(req));
+  const now = Date.now();
+  const ipState = throttleState(ipKey);
+  if (Number(throttleState(accountKey).blocked_until || 0) > now || Number(ipState.blocked_until || 0) > now) {
     return res.status(429).json({ error: 'Wait one minute before requesting another code.' });
   }
-  if (isHostEdition() && user && user.role !== 'owner' && settingValue('host_maintenance_mode', '0') === '1') {
-    return res.status(503).json({ error: 'Host maintenance is active. Only the panel owner can sign in.' });
-  }
-  passwordResetRequests.set(requestKey, Date.now());
+  const saveThrottle = db.prepare(`INSERT INTO auth_throttle (key, failures, window_started_at, blocked_until, updated_at)
+    VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET failures=excluded.failures,
+    window_started_at=excluded.window_started_at, blocked_until=excluded.blocked_until, updated_at=excluded.updated_at`);
+  const sameWindow = now - Number(ipState.window_started_at || 0) < 60000;
+  const requests = (sameWindow ? Number(ipState.failures || 0) : 0) + 1;
+  saveThrottle.run(accountKey, 1, now, now + 60000, now);
+  saveThrottle.run(ipKey, requests, sameWindow ? ipState.window_started_at : now, requests >= 10 ? now + 60000 : 0, now);
   if (user) {
     const code = String(crypto.randomInt(100000, 1000000));
     db.prepare(`
@@ -4812,15 +4853,10 @@ app.post('/api/password/forgot', asyncRoute(async (req, res) => {
       VALUES (?, ?, ?, 0)
       ON CONFLICT(email) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at, attempts = 0, created_at = CURRENT_TIMESTAMP
     `).run(email, otpHash(email, code), Date.now() + 10 * 60 * 1000);
-    let delivery = 'If that email exists, an OTP was sent or logged for the owner.';
-    await sendPasswordOtp(email, code).then((message) => {
-      delivery = message;
-    }).catch(async (error) => {
+    await sendPasswordOtp(email, code).catch(async (error) => {
       console.error(`Password reset OTP delivery failed: ${error.message}`);
       await fs.promises.appendFile(path.join(dataRoot, 'password-reset-otp.log'), `${new Date().toISOString()} ${email} ${code}\n`, { mode: 0o600 }).catch(() => {});
-      delivery = 'Email delivery failed. Owner can read data/password-reset-otp.log on the VPS.';
     });
-    return res.json({ ok: true, message: delivery });
   }
   res.json({ ok: true, message: 'If that email exists, an OTP was sent or logged for the owner.' });
 }));
@@ -4830,7 +4866,8 @@ app.post('/api/password/reset', (req, res) => {
   const otp = String(req.body.otp || '').trim();
   const password = String(req.body.password || '');
   if (!email.includes('@') || !/^\d{6}$/.test(otp)) return res.status(400).json({ error: 'Email and 6-digit OTP are required.' });
-  if (password.length < 12) return res.status(400).json({ error: 'Password must be at least 12 characters.' });
+  const passwordError = passwordPolicyError(password);
+  if (passwordError) return res.status(400).json({ error: passwordError });
   const row = db.prepare('SELECT * FROM password_reset_otps WHERE email = ?').get(email);
   if (!row || row.expires_at < Date.now()) return res.status(400).json({ error: 'OTP expired. Request a new code.' });
   if (row.attempts >= 5) return res.status(429).json({ error: 'Too many OTP attempts. Request a new code.' });
@@ -4850,12 +4887,8 @@ app.post('/api/password/reset', (req, res) => {
 
 app.post('/api/logout', (req, res) => {
   if (req.user?.session_id) aiChat.closeSession(req.user.session_id);
-  const rawCookie = String(req.headers.cookie || '')
-    .split(';')
-    .map((item) => item.trim())
-    .find((item) => item.startsWith(`${SESSION_COOKIE}=`));
-
-  if (rawCookie) clearSession(decodeURIComponent(rawCookie.slice(SESSION_COOKIE.length + 1)));
+  const cookie = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (cookie) clearSession(cookie);
   clearSessionCookie(res);
   res.json({ ok: true });
 });
@@ -5242,6 +5275,7 @@ app.post('/api/servers/:id/world-convert', requirePermission(capabilities.SERVER
 
 app.post('/api/host/provision', asyncRoute(async (req, res) => {
   if (!isHostApiAuthorized(req)) return res.status(401).json({ error: 'Host API token required.' });
+  if (!isHostEdition()) return res.status(403).json({ error: 'Host provisioning requires the host edition.' });
   const account = req.body.account || {};
   const serverInput = req.body.server || req.body;
   const email = account.email || req.body.email;
@@ -5254,6 +5288,8 @@ app.post('/api/host/provision', asyncRoute(async (req, res) => {
   }
   const type = serverInput.type === 'java' ? 'java' : 'bedrock';
   const selectedSoftware = findSoftware(serverInput.softwareKey) || defaultSoftware(type);
+  if (!selectedSoftware || selectedSoftware.edition !== type) throw new Error('Selected software is not compatible with this server type.');
+  assertHostServerQuota(user.id);
   const maxCpu = hostCpuCount();
   const cpuCores = clampNumber(serverInput.cpuCores, 1, maxCpu, 1);
   const memoryMb = clampMemoryMb(serverInput.ramMb || serverInput.maxMemoryMb, 1024);
@@ -6271,24 +6307,28 @@ app.patch('/api/servers/:id', requirePermission(capabilities.SERVER_MANAGE, perm
 app.delete('/api/servers/:id', requirePermission(capabilities.SERVER_MANAGE, permissions.MANAGE_SERVERS), asyncRoute(async (req, res) => {
   const server = getServerOr404(req.params.id, req.user);
   if (runtimeStatus(server.id) === 'online') return res.status(400).json({ error: 'Stop the server before deleting it.' });
-  const root = assertInside(serversRoot, server.server_path || serverPath(server.id, server.name));
-  setSettingValue(serverTombstoneKey(server.id), JSON.stringify({ deletedAt: Date.now(), root }));
-  const pendingRestart = crashRestartTimers.get(server.id);
-  if (pendingRestart) clearTimeout(pendingRestart);
-  crashRestartTimers.delete(server.id);
-  crashHistory.delete(server.id);
-  closeWakeWatcher(server.id);
-  db.prepare('DELETE FROM servers WHERE id = ?').run(server.id);
-  serverSizeCache.delete(Number(server.id));
-  invalidateJavaEula(server.id);
-  const removalError = await fs.promises.rm(assertInside(serversRoot, root), { recursive: true, force: true })
-    .then(() => null)
-    .catch((error) => error);
-  const identityCleanup = removalError ? { removed: false, reason: 'server-cleanup-pending' } : removeServerIdentity(server.id);
-  db.prepare('DELETE FROM panel_settings WHERE key = ?').run(`server_backup_timezone_${server.id}`);
-  await fs.promises.rm(assertInside(backupsRoot, path.join(backupsRoot, String(server.id))), { recursive: true, force: true }).catch(() => {});
-  appendLog(server.id, '[NexusPanel] Server deleted.');
-  res.json({ ok: true, cleanupPending: Boolean(removalError), identityCleanup });
+  const release = beginExclusiveServerFileOperation(server.id);
+  try {
+    const root = assertInside(serversRoot, server.server_path || serverPath(server.id, server.name));
+    if (root === serversRoot) throw new Error('Cannot delete the entire server storage directory.');
+    setSettingValue(serverTombstoneKey(server.id), JSON.stringify({ deletedAt: Date.now(), root }));
+    const pendingRestart = crashRestartTimers.get(server.id);
+    if (pendingRestart) clearTimeout(pendingRestart);
+    crashRestartTimers.delete(server.id);
+    crashHistory.delete(server.id);
+    closeWakeWatcher(server.id);
+    db.prepare('DELETE FROM servers WHERE id = ?').run(server.id);
+    serverSizeCache.delete(Number(server.id));
+    invalidateJavaEula(server.id);
+    const removalError = await fs.promises.rm(assertInside(serversRoot, root), { recursive: true, force: true })
+      .then(() => null)
+      .catch((error) => error);
+    const identityCleanup = removalError ? { removed: false, reason: 'server-cleanup-pending' } : removeServerIdentity(server.id);
+    db.prepare('DELETE FROM panel_settings WHERE key = ?').run(`server_backup_timezone_${server.id}`);
+    await fs.promises.rm(assertInside(backupsRoot, path.join(backupsRoot, String(server.id))), { recursive: true, force: true }).catch(() => {});
+    appendLog(server.id, '[NexusPanel] Server deleted.');
+    res.json({ ok: true, cleanupPending: Boolean(removalError), identityCleanup });
+  } finally { release(); }
 }));
 
 app.patch('/api/servers/:id/software', requirePermission(capabilities.SOFTWARE_MANAGE, permissions.MANAGE_SERVERS), (req, res) => {
@@ -6313,14 +6353,17 @@ app.patch('/api/servers/:id/software', requirePermission(capabilities.SOFTWARE_M
 app.post('/api/servers/:id/software/install', requirePermission(capabilities.SOFTWARE_MANAGE, permissions.MANAGE_SERVERS), asyncRoute(async (req, res) => {
   const id = Number(req.params.id);
   const target = getServerOr404(id, req.user);
+  if (runtimeStatus(id) === 'online') return res.status(409).json({ error: 'Stop the server before installing software.' });
 
-  const selectedSoftware = findSoftware(req.body.softwareKey || target.software_key) || defaultSoftware(target.type);
+  const selectedSoftware = findSoftware(req.body.softwareKey || target.software_key)
+    || (target.nexu_payload ? null : defaultSoftware(target.type));
   if (!selectedSoftware && target.nexu_payload) {
     // Nexu templates can carry arbitrary installer shell commands. Running them
     // is a host-level code-execution primitive, so it is gated to the owner.
     if (!ownerOnly(req)) {
       return res.status(403).json({ error: 'Only the owner can run Nexu template installer commands.' });
     }
+    const release = beginExclusiveServerFileOperation(id);
     installNexuTemplate(target)
       .catch((error) => {
         db.prepare(`
@@ -6329,18 +6372,25 @@ app.post('/api/servers/:id/software/install', requirePermission(capabilities.SOF
           WHERE id = ?
         `).run(error.message, id);
         appendLog(id, `[NexusPanel] Nexu install failed: ${error.message}`);
-      });
+      }).finally(release);
     return res.json({ server: serverPayload(db.prepare('SELECT * FROM servers WHERE id = ?').get(id)) });
   }
   if (!selectedSoftware || selectedSoftware.edition !== target.type) {
     return res.status(400).json({ error: 'Selected software is not compatible with this server.' });
+  }
+  if (selectedSoftware.key === 'forge' && process.platform !== 'linux') {
+    return res.status(409).json({ error: 'Automatic Forge installation requires Linux with ASF isolation.' });
   }
 
   const root = ensureServerDirs({ ...target, server_path: target.server_path || serverPath(target.id, target.name) });
 const executablePath = path.join(root, selectedSoftware.executable);
 
 // Ensure the server root exists
-await fs.promises.mkdir(path.dirname(executablePath), { recursive: true });
+fs.mkdirSync(path.dirname(executablePath), { recursive: true });
+ensureRuntimeEnvironment(root);
+if (fs.lstatSync(executablePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+  return res.status(409).json({ error: 'Remove the symlink at the server executable path before installing software.' });
+}
 
 const downloadPath = selectedSoftware.key === 'forge'
   ? path.join(root, 'runtime', 'forge-installer.jar')
@@ -6349,13 +6399,15 @@ const downloadPath = selectedSoftware.key === 'forge'
   : executablePath;  // ✅ Download directly to server root
 
 const version = String(req.body.softwareVersion || target.software_version || 'latest').trim().slice(0, 32) || 'latest';
-db.prepare(`
+const release = beginExclusiveServerFileOperation(id);
+try { db.prepare(`
   UPDATE servers
   SET server_path = ?, software_key = ?, software_version = ?, executable_path = ?,
       install_status = 'installing', install_progress = 10,
       install_message = 'Resolving downloadable version'
   WHERE id = ?
-`).run(root, selectedSoftware.key, version, executablePath, id);
+`).run(root, selectedSoftware.key, version, executablePath, id); }
+catch (error) { release(); throw error; }
 
 resolveDownload(selectedSoftware, version)
   .then(async (download) => {
@@ -6371,7 +6423,7 @@ resolveDownload(selectedSoftware, version)
     db.prepare('UPDATE servers SET software_version = ?, install_progress = ?, install_message = ? WHERE id = ?')
       .run(download.version, baseProgress, `Downloading ${selectedSoftware.name} ${download.version}`, id);
     if (selectedSoftware.key === 'forge') {
-      await installForgeServer(root, id, download, executablePath, (progress, message) => {
+      await installForgeServer(root, target, download, executablePath, (progress, message) => {
         db.prepare('UPDATE servers SET install_progress = ?, install_message = ? WHERE id = ?').run(progress, message, id);
       });
     } else {
@@ -6424,7 +6476,7 @@ resolveDownload(selectedSoftware, version)
       WHERE id = ?
     `).run(error.message, id);
     appendLog(id, `[NexusPanel] Install failed: ${error.message}`);
-  });
+  }).finally(release);
 
 res.json({ server: serverPayload(db.prepare('SELECT * FROM servers WHERE id = ?').get(id)) });
 }));
@@ -6831,7 +6883,9 @@ app.get('/api/presence', requireAuth, (req, res) => {
       ? 'presence.server_id = ?'
       : req.user.role === 'owner'
         ? '(presence.server_id IS NULL OR presence.server_id IN (SELECT id FROM servers))'
-        : '(presence.server_id IS NULL OR presence.server_id IN (SELECT id FROM servers WHERE owner_user_id IS NULL OR owner_user_id = ?))'}
+        : isHostEdition()
+          ? '(presence.server_id IS NULL OR presence.server_id IN (SELECT id FROM servers WHERE owner_user_id = ?))'
+          : '(presence.server_id IS NULL OR presence.server_id IN (SELECT id FROM servers WHERE owner_user_id IS NULL OR owner_user_id = ?))'}
     ORDER BY presence.updated_at DESC
     LIMIT 30
   `).all(...(serverId ? [serverId] : req.user.role === 'owner' ? [] : [req.user.id]));
@@ -7256,21 +7310,10 @@ app.post('/api/public/backups/:token/:name', asyncRoute(async (req, res) => {
 
 app.post('/api/servers/:id/backups/import-url', requirePermission(capabilities.BACKUPS_MANAGE, permissions.MANAGE_FILES), asyncRoute(async (req, res) => {
   const server = getServerOr404(req.params.id, req.user);
-  const url = await validatePublicBackupUrl(req.body.url);
-  // fetchPinned connects to the DNS-validated IP, closing the rebinding window.
-  const response = await fetchPinned(url, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/octet-stream',
-      'X-NexusPanel-Transfer': 'backup-v1',
-    },
-    redirect: 'error',
-    signal: AbortSignal.timeout(30 * 60 * 1000),
-  });
-  if (!response.ok || !response.body) throw new Error(`Remote panel returned HTTP ${response.status}.`);
-  const maxBytes = Math.max(1, Number(process.env.NEXUSPANEL_MAX_REMOTE_BACKUP_GB || 20)) * 1024 * 1024 * 1024;
-  const contentLength = Number(response.headers.get('content-length') || 0);
-  if (contentLength > maxBytes) throw new Error('Remote backup is larger than the configured import limit.');
+  const validated = await validatePublicBackupUrl(req.body.url);
+  const { url } = validated;
+  const configuredLimit = Number(process.env.NEXUSPANEL_MAX_REMOTE_BACKUP_GB || 20);
+  const maxBytes = (Number.isFinite(configuredLimit) ? Math.max(1, configuredLimit) : 20) * 1024 * 1024 * 1024;
   const rawName = decodeURIComponent(url.pathname.split('/').pop() || 'shared-backup.zip');
   let name = safeAttachmentName(rawName).endsWith('.zip') ? safeAttachmentName(rawName) : `${safeAttachmentName(rawName)}.zip`;
   const backupsDir = assertInside(backupsRoot, path.join(backupsRoot, String(server.id)));
@@ -7280,14 +7323,24 @@ app.post('/api/servers/:id/backups/import-url', requirePermission(capabilities.B
   }
   const target = assertInside(backupsDir, path.join(backupsDir, name));
   const temporary = `${target}.${crypto.randomBytes(6).toString('hex')}.download`;
+  const response = await requestPublicBackup(validated, AbortSignal.timeout(30 * 60 * 1000));
+  if (response.statusCode !== 200) {
+    response.destroy();
+    throw new Error(`Remote panel returned HTTP ${response.statusCode}.`);
+  }
+  const contentLength = Number(response.headers['content-length'] || 0);
+  if (contentLength > maxBytes) {
+    response.destroy();
+    throw new Error('Remote backup is larger than the configured import limit.');
+  }
   let received = 0;
-  const source = Readable.fromWeb(response.body);
-  source.on('data', (chunk) => {
+  const limiter = new Transform({ transform(chunk, _encoding, callback) {
     received += chunk.length;
-    if (received > maxBytes) source.destroy(new Error('Remote backup exceeded the configured import limit.'));
-  });
+    if (received > maxBytes) return callback(new Error('Remote backup exceeded the configured import limit.'));
+    callback(null, chunk);
+  } });
   try {
-    await pipeline(source, fs.createWriteStream(temporary, { flags: 'wx', mode: 0o600 }));
+    await pipeline(response, limiter, fs.createWriteStream(temporary, { flags: 'wx', mode: 0o600 }));
     if (!isZipFile(temporary)) throw new Error('Remote file is not a valid ZIP backup.');
     await fs.promises.rename(temporary, target);
   } catch (error) {
@@ -7436,7 +7489,10 @@ app.use('/api/servers/:id/files', requirePermission(capabilities.FILES_MANAGE, p
   let release;
   try {
     const server = getServerOr404(req.params.id, req.user);
-    if (runtimeStatus(server.id) === 'online') {
+    if (req.method === 'POST' && /^\/extract\/?$/i.test(req.path)) {
+      release = beginExclusiveServerFileOperation(server.id);
+      req.releaseArchiveOperation = release;
+    } else if (runtimeStatus(server.id) === 'online') {
       release = beginLiveServerFileOperation(server.id);
     } else {
       release = beginServerFileOperation(server.id);
@@ -7448,7 +7504,7 @@ app.use('/api/servers/:id/files', requirePermission(capabilities.FILES_MANAGE, p
   const finish = () => {
     if (done) return;
     done = true;
-    release();
+    if (!req.archiveOperationTransferred) release();
   };
   res.once('finish', finish);
   res.once('close', finish);
@@ -7741,7 +7797,9 @@ app.get('/api/servers/:id/files/upload-status', requirePermission(capabilities.F
   const target = safeServerFile(server, req.query.path || '');
   if (!target.relative) return res.status(400).json({ error: 'Choose a destination file path.' });
   const totalSize = Number(req.query.size || 0);
-  const partialPath = `${target.absolute}.uploading`;
+  if (!Number.isSafeInteger(totalSize) || totalSize < 0) return res.status(400).json({ error: 'Invalid upload size.' });
+  return withKeyedOperation(`upload:${server.id}:${target.relative}`, async () => {
+  const partialPath = uploadPartialPath(target);
   const partial = await fs.promises.stat(partialPath).catch(() => null);
   const complete = await fs.promises.stat(target.absolute).catch(() => null);
   const expectedFileHash = String(req.query.sha256 || '').trim().toLowerCase();
@@ -7750,11 +7808,8 @@ app.get('/api/servers/:id/files/upload-status', requirePermission(capabilities.F
   // A same-named but different file must not resume onto a stale partial:
   // earlier the bytes were appended and the upload only failed after the
   // whole transfer with a checksum mismatch.
-  const differentFile = Boolean(expectedFileHash && session?.sha256 && session.sha256 !== expectedFileHash);
-  if (partial && session && (Number(session.size) !== totalSize || differentFile)) {
-    await fs.promises.rm(partialPath, { force: true });
-    chunks = [];
-  }
+  const differentFile = Boolean(session && String(session.sha256 || '') !== expectedFileHash);
+  if (!partial || !session || Number(session.size) !== totalSize || differentFile || chunks.some((range) => range.end > partial.size || range.end > totalSize)) chunks = [];
   if (complete && complete.isFile() && expectedFileHash && complete.size === totalSize) {
     if (expectedFileHash) {
       const actual = await fileSha256Hex(target.absolute);
@@ -7762,15 +7817,13 @@ app.get('/api/servers/:id/files/upload-status', requirePermission(capabilities.F
         // The destination may be an unrelated existing file. Keep it until
         // the replacement has been fully uploaded and verified.
       } else {
-        db.prepare('DELETE FROM upload_sessions WHERE server_id = ? AND relative_path = ?').run(server.id, target.relative);
-        liveUploadProgress.delete(uploadProgressKey(server.id, target.relative));
         return res.json({ uploadedBytes: complete.size, uploadedChunks: [{ start: 0, end: complete.size }], complete: true, sha256: expectedFileHash });
       }
     }
   }
   const uploadedBytes = partial ? uploadedRangeBytes(chunks) : 0;
-  upsertUploadSession(server.id, target.relative, totalSize, uploadedBytes, uploadedBytes ? 'paused' : 'waiting', uploadedBytes ? 'Ready to resume exact chunks' : 'Waiting for upload', chunks, expectedFileHash);
   res.json({ uploadedBytes, uploadedChunks: chunks, complete: false });
+  });
 }));
 
 app.post('/api/servers/:id/files/upload-chunk', requirePermission(capabilities.FILES_MANAGE, permissions.MANAGE_FILES), asyncRoute(async (req, res) => {
@@ -7783,21 +7836,27 @@ app.post('/api/servers/:id/files/upload-chunk', requirePermission(capabilities.F
   const totalSize = Number(req.query.size || 0);
   const expectedChunkHash = String(req.query.chunkSha256 || '').trim().toLowerCase();
   const expectedFileHash = String(req.query.fileSha256 || '').trim().toLowerCase();
+  if ([expectedFileHash, expectedChunkHash].some((hash) => hash && !/^[a-f0-9]{64}$/.test(hash))) {
+    return res.status(400).json({ error: 'Invalid upload checksum.' });
+  }
   if (!Number.isSafeInteger(offset) || offset < 0) return res.status(400).json({ error: 'Invalid upload offset.' });
   if (!Number.isSafeInteger(totalSize) || totalSize < req.body.length) return res.status(400).json({ error: 'Invalid upload size.' });
   if (offset + req.body.length > totalSize) return res.status(400).json({ error: 'Chunk exceeds declared upload size.' });
   // Disk-exhaustion defense: cap the declared total so a client cannot reserve
   // an unbounded sparse file inside the server root.
-  const maxUploadBytes = Math.max(1, Number(process.env.NEXUSPANEL_MAX_UPLOAD_GB || 50)) * 1024 * 1024 * 1024;
+  const configuredUploadLimit = Number(process.env.NEXUSPANEL_MAX_UPLOAD_GB || 50);
+  const maxUploadBytes = (Number.isFinite(configuredUploadLimit) ? Math.max(1, configuredUploadLimit) : 50) * 1024 * 1024 * 1024;
   if (totalSize > maxUploadBytes) return res.status(413).json({ error: 'Upload exceeds the configured size limit.' });
   if (expectedChunkHash && sha256Hex(req.body) !== expectedChunkHash) {
     return res.status(409).json({ error: 'Chunk checksum mismatch. Retrying this chunk is safe.' });
   }
   await fs.promises.mkdir(path.dirname(target.absolute), { recursive: true });
-  const partialPath = `${target.absolute}.uploading`;
+  const partialPath = uploadPartialPath(target);
   let existing = uploadSession(server.id, target.relative);
   if (existing && existing.status === 'canceled') return res.status(409).json({ error: 'Upload was canceled.' });
-  if (existing && expectedFileHash && existing.sha256 && existing.sha256 !== expectedFileHash) {
+  const partial = fs.lstatSync(partialPath, { throwIfNoEntry: false });
+  if ((partial && !existing) || (existing && (!partial || Number(existing.size) !== totalSize
+    || String(existing.sha256 || '') !== expectedFileHash || parseChunkRanges(existing.chunks_json).some((range) => range.end > partial.size || range.end > totalSize)))) {
     // Same destination name, different file contents: drop the stale partial
     // so the new upload starts clean instead of corrupting the result.
     await fs.promises.rm(partialPath, { force: true }).catch(() => {});
@@ -7808,11 +7867,22 @@ app.post('/api/servers/:id/files/upload-chunk', requirePermission(capabilities.F
   const chunkEnd = offset + req.body.length;
   const overlaps = existingChunks.some((range) => offset < range.end && chunkEnd > range.start);
   if (overlaps) {
+    if (existingChunks.some((range) => offset >= range.start && chunkEnd <= range.end)) {
+      const handle = await fs.promises.open(partialPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      try {
+        const bytes = Buffer.alloc(req.body.length);
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
+        if (bytesRead === bytes.length && bytes.equals(req.body)) {
+          return res.json({ ok: true, path: target.relative, uploadedBytes: uploadedRangeBytes(existingChunks), complete: false });
+        }
+      } finally { await handle.close(); }
+    }
     return res.status(409).json({ error: 'Upload chunk overlaps an already committed range. Resume from the reported chunks.' });
   }
-  if (!fs.existsSync(partialPath)) await fs.promises.writeFile(partialPath, Buffer.alloc(0));
-  const handle = await fs.promises.open(partialPath, 'r+');
+  const handle = await fs.promises.open(partialPath, fs.constants.O_RDWR | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), 0o600);
   try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid upload temporary file.');
     // A positional write is allowed to complete short; looping keeps the
     // partial file aligned with the offsets the client retries from.
     let written = 0;
@@ -7850,13 +7920,26 @@ app.post('/api/servers/:id/files/upload-complete', requirePermission(capabilitie
   const server = getServerOr404(req.params.id, req.user);
   const target = safeServerFile(server, req.body.path || '');
   if (!target.relative) return res.status(400).json({ error: 'Choose a destination file path.' });
+  return withKeyedOperation(`upload:${server.id}:${target.relative}`, async () => {
   await safeTimelinePoint(server, req, 'Before upload complete', `Captured state before completing ${target.relative}.`);
   const totalSize = Number(req.body.size || 0);
   const expectedFileHash = String(req.body.sha256 || '').trim().toLowerCase();
-  const partialPath = `${target.absolute}.uploading`;
+  if (!Number.isSafeInteger(totalSize) || totalSize < 0 || (expectedFileHash && !/^[a-f0-9]{64}$/.test(expectedFileHash))) {
+    return res.status(400).json({ error: 'Invalid upload size or checksum.' });
+  }
+  const partialPath = uploadPartialPath(target);
   const stats = await fs.promises.stat(partialPath).catch(() => null);
-  if (!stats || !stats.isFile()) return res.status(404).json({ error: 'Upload session file was not found.' });
+  if (!stats || !stats.isFile()) {
+    const completed = await fs.promises.stat(target.absolute).catch(() => null);
+    if (expectedFileHash && completed?.isFile() && completed.size === totalSize && await fileSha256Hex(target.absolute) === expectedFileHash) {
+      return res.json({ ok: true, path: target.relative, uploadedBytes: totalSize, complete: true, sha256: expectedFileHash });
+    }
+    return res.status(404).json({ error: 'Upload session file was not found.' });
+  }
   const session = uploadSession(server.id, target.relative);
+  if (!session || Number(session.size) !== totalSize || (session.sha256 && expectedFileHash !== session.sha256)) {
+    return res.status(409).json({ error: 'Upload session does not match this file.' });
+  }
   const chunks = mergeChunkRanges(parseChunkRanges(session?.chunks_json));
   if (chunks.length !== 1 || chunks[0].start !== 0 || chunks[0].end !== totalSize) {
     upsertUploadSession(server.id, target.relative, totalSize || stats.size, uploadedRangeBytes(chunks), 'paused', 'Missing chunks; resume upload', chunks);
@@ -7876,28 +7959,33 @@ app.post('/api/servers/:id/files/upload-complete', requirePermission(capabilitie
   db.prepare('DELETE FROM upload_sessions WHERE server_id = ? AND relative_path = ?').run(server.id, target.relative);
   liveUploadProgress.delete(uploadProgressKey(server.id, target.relative));
   res.status(201).json({ ok: true, path: target.relative, uploadedBytes: totalSize, complete: true, sha256: finalHash });
+  });
 }));
 
 app.post('/api/servers/:id/files/upload-pause', requirePermission(capabilities.FILES_MANAGE, permissions.MANAGE_FILES), asyncRoute(async (req, res) => {
   const server = getServerOr404(req.params.id, req.user);
   const target = safeServerFile(server, req.body.path || '');
   if (!target.relative) return res.status(400).json({ error: 'Choose an upload path.' });
-  const partial = await fs.promises.stat(`${target.absolute}.uploading`).catch(() => null);
+  return withKeyedOperation(`upload:${server.id}:${target.relative}`, async () => {
+  const partial = await fs.promises.stat(uploadPartialPath(target)).catch(() => null);
   const session = uploadSession(server.id, target.relative);
   const chunks = mergeChunkRanges(parseChunkRanges(session?.chunks_json));
   liveUploadProgress.delete(uploadProgressKey(server.id, target.relative));
   upsertUploadSession(server.id, target.relative, Number(req.body.size || partial?.size || 0), uploadedRangeBytes(chunks), 'paused', 'Paused', chunks);
   res.json({ uploads: uploadRows(server.id) });
+  });
 }));
 
 app.delete('/api/servers/:id/files/upload-session', requirePermission(capabilities.FILES_MANAGE, permissions.MANAGE_FILES), asyncRoute(async (req, res) => {
   const server = getServerOr404(req.params.id, req.user);
   const target = safeServerFile(server, req.query.path || '');
   if (!target.relative) return res.status(400).json({ error: 'Choose an upload path.' });
-  await fs.promises.rm(`${target.absolute}.uploading`, { force: true }).catch(() => {});
+  return withKeyedOperation(`upload:${server.id}:${target.relative}`, async () => {
+  await fs.promises.rm(uploadPartialPath(target), { force: true });
   db.prepare('DELETE FROM upload_sessions WHERE server_id = ? AND relative_path = ?').run(server.id, target.relative);
   liveUploadProgress.delete(uploadProgressKey(server.id, target.relative));
   res.json({ uploads: uploadRows(server.id) });
+  });
 }));
 
 app.post('/api/servers/:id/files/mkdir', requirePermission(capabilities.FILES_MANAGE, permissions.MANAGE_FILES), asyncRoute(async (req, res) => {
@@ -8015,6 +8103,7 @@ app.post('/api/servers/:id/files/extract', requirePermission(capabilities.FILES_
     let entries;
     try {
       entries = archiveEntries(source.absolute);
+      for (const entry of entries) assertSafeArchiveEntry(entry, destinationDir.absolute);
     } catch (error) {
       if (error.message.startsWith('Archive contains a link or special file')) {
         return res.status(400).json({ error: `${source.relative}: ${error.message}` });
@@ -8026,7 +8115,7 @@ app.post('/api/servers/:id/files/extract', requirePermission(capabilities.FILES_
       return res.status(403).json({ error: `Archive contains protected NexusPanel metadata/runtime path: ${blockedEntry}` });
     }
     if (mode === 'fail') {
-      const collisions = archiveCollisions(source.absolute, destinationDir.absolute);
+      const collisions = archiveCollisions(source.absolute, destinationDir.absolute, entries);
       if (collisions.length) {
         return res.status(409).json({
           error: `Extract would replace ${collisions.length} existing file(s). Choose Replace all or Skip existing.`,
@@ -8035,46 +8124,43 @@ app.post('/api/servers/:id/files/extract', requirePermission(capabilities.FILES_
       }
     }
     extracted.push(source.relative);
-    requestedEntries.push({ source, entries });
+    requestedEntries.push(source.absolute);
   }
   const worker = path.join(__dirname, 'file_operation_worker.js');
+  const releaseJob = req.releaseArchiveOperation;
+  if (!releaseJob) throw new Error('Archive extraction requires an exclusive stopped-server file operation.');
+  if (res.destroyed) return;
+  req.archiveOperationTransferred = true;
   const job = startProgressJob(fileOperationJobs, server.id, 'extract', async (report) => {
-    const totalEntries = requestedEntries.reduce((sum, item) => sum + item.entries.length, 0);
-    const expected = requestedEntries.flatMap((item) => item.entries.map((entry) => path.resolve(destinationDir.absolute, ...entry.replaceAll('\\', '/').split('/'))));
-    const child = spawn(process.execPath, [worker], {
-      cwd: path.join(__dirname, '..'),
-      windowsHide: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
-      env: {
-        PATH: process.env.PATH || '',
-        SystemRoot: process.env.SystemRoot || '',
-        WINDIR: process.env.WINDIR || '',
-        TEMP: process.env.TEMP || '',
-        TMP: process.env.TMP || '',
-        NEXUSPANEL_WORKER_ARCHIVES: JSON.stringify(requestedEntries.map((item) => item.source.absolute)),
-        NEXUSPANEL_WORKER_DESTINATION: destinationDir.absolute,
-        NEXUSPANEL_WORKER_MODE: mode,
-      },
-    });
-    let stderr = '';
-    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-4000); });
-    let error;
-    const finish = new Promise((resolve) => child.once('error', (cause) => { error = cause; resolve(); }).once('exit', (code) => { if (code !== 0) error = new Error(stderr.trim() || `Archive extraction exited with code ${code}.`); resolve(); }));
-    const timer = setInterval(() => {
-      let completed = 0;
-      for (const filename of expected) {
-        try {
-          const stats = fs.statSync(filename);
-          if (mode === 'skip' || stats.mtimeMs >= job.createdAt - 1000) completed += 1;
-        } catch {}
-      }
-      report({ percent: totalEntries ? Math.min(99, Math.floor(completed / totalEntries * 100)) : 0, message: `Extracting ${completed}/${totalEntries} files` });
-    }, 250);
-    await finish;
-    clearInterval(timer);
-    if (error) throw error;
-    report({ percent: 100, message: `Extracted ${extracted.length} archive(s)` });
-    return { ok: true, paths: extracted, destination: destinationDir.relative };
+    try {
+      let output = '';
+      await runCommand(process.execPath, [worker], {
+        cwd: path.join(__dirname, '..'),
+        windowsHide: true,
+        env: {
+          PATH: process.env.PATH || '',
+          SystemRoot: process.env.SystemRoot || '',
+          WINDIR: process.env.WINDIR || '',
+          TEMP: process.env.TEMP || '',
+          TMP: process.env.TMP || '',
+          NEXUSPANEL_WORKER_ARCHIVES: JSON.stringify(requestedEntries),
+          NEXUSPANEL_WORKER_DESTINATION: destinationDir.absolute,
+          NEXUSPANEL_WORKER_MODE: mode,
+        },
+      }, (chunk) => {
+        output = `${output}${chunk}`.slice(-4000);
+        const lines = output.split('\n');
+        output = lines.pop();
+        for (const line of lines) {
+          const completed = Number(line.match(/^extracted:(\d+)$/)?.[1]);
+          if (Number.isInteger(completed) && completed > 0 && completed <= extracted.length) {
+            report({ percent: Math.min(99, Math.round(completed / extracted.length * 100)), message: `Extracted ${completed}/${extracted.length} archives` });
+          }
+        }
+      });
+      report({ percent: 100, message: `Extracted ${extracted.length} archive(s)` });
+      return { ok: true, paths: extracted, destination: destinationDir.relative };
+    } finally { releaseJob(); }
   });
   res.status(202).json({ job: progressJobPayload(job) });
 }));
@@ -8538,7 +8624,7 @@ async function ensureInitialOwner() {
   const envPassword = String(process.env.NEXUSPANEL_OWNER_PASSWORD || '');
   if (!envEmail || !envPassword) {
     ensureSetupToken();
-    console.log('No owner account exists yet. Complete first-run setup using the setup URL printed by the installer.');
+    console.log('No owner account exists yet. Run nexuspanel setup-url or node backend/cli.js setup-url for the first-run link.');
     return;
   }
 
@@ -8555,13 +8641,15 @@ async function ensureInitialOwner() {
 
 async function start() {
   await ensureInitialOwner();
+  db.prepare("UPDATE servers SET install_status = 'failed', install_progress = 0, install_message = ? WHERE install_status = 'installing'")
+    .run('Installation was interrupted by a panel restart. Retry the installation.');
   const recovered = recoverServerFolders();
   if (recovered.length) console.log(`Recovered ${recovered.length} server folder(s) into the database.`);
   startSchedulers();
   startConfiguredServers();
   refreshWakeWatchers();
   setInterval(refreshWakeWatchers, 15000).unref();
-  app.listen(port, () => {
+  app.listen(port, process.env.NEXUSPANEL_BIND_HOST || undefined, () => {
     console.log(`NexusPanel running at http://localhost:${port}`);
     void migrateLegacyBackups();
   });

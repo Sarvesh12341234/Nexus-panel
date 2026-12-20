@@ -3,6 +3,8 @@
 function requestSecurityError(req) {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return '';
   if (/^\/tebex\/webhook\//.test(req.path)) return '';
+  if (req.method === 'POST' && /^\/public\/backups\/[^/]+\/[^/]+$/.test(req.path)
+      && req.headers['x-nexuspanel-transfer'] === 'backup-v1') return '';
   // Host API tokens are accepted only by the dedicated host provisioning
   // endpoint. A blanket exemption would let a stolen token bypass the
   // browser CSRF/origin gate on every mutating panel route.

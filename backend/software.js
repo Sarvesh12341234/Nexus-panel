@@ -168,7 +168,7 @@ function parseJavaMajor(output) {
 }
 
 function installedJavaMajor() {
-  const result = spawnSync('java', ['-version'], { encoding: 'utf8', windowsHide: true });
+  const result = spawnSync('java', ['-version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
   if (result.error || result.status !== 0) return 0;
   return parseJavaMajor(`${result.stderr || ''}\n${result.stdout || ''}`);
 }

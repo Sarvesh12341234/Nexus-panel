@@ -41,7 +41,7 @@ for (const removed of [
 // --- Tebex webhook: signature-gated, raw-body captured, CSRF-exempt ---
 assert(index.includes("'/api/tebex/webhook/:serverId', express.raw"), 'Tebex webhook raw-body middleware missing');
 assert(index.includes('tebex.ingestWebhook'), 'Tebex webhook ingest missing');
-assert(index.includes('/^\\/tebex\\/webhook\\//.test(req.path)'), 'Tebex CSRF exemption missing');
+assert(backendSource('request_security.js').includes('/^\\/tebex\\/webhook\\//.test(req.path)'), 'Tebex CSRF exemption missing');
 const tebex = backendSource('tebex.js');
 assert(tebex.includes('verifyWebhookSignature'), 'webhook signature verification missing');
 assert(tebex.includes('crypto.timingSafeEqual'), 'webhook signature compare must be timing-safe');

@@ -1,5 +1,6 @@
 const params = new URLSearchParams(window.location.search);
-const token = params.get('token') || '';
+const fragment = new URLSearchParams(window.location.hash.slice(1));
+const token = fragment.get('token') || params.get('token') || '';
 const form = document.getElementById('setupForm');
 const errorMsg = document.getElementById('errorMsg');
 const submitBtn = form.querySelector('button[type="submit"]');
@@ -10,18 +11,19 @@ function showError(message) {
 }
 
 async function verifySetupState() {
-  if (!token) {
-    showError('This setup link is incomplete. Use the setup URL printed by the installer.');
-    submitBtn.disabled = true;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    showError('This setup link is incomplete. Get a new link with nexuspanel setup-url.');
     return false;
   }
   try {
     const response = await fetch('/api/bootstrap', { credentials: 'same-origin' });
+    if (!response.ok) throw new Error('Could not check setup status.');
     const data = await response.json();
     if (!data.needsSetup) {
       window.location.replace('/login.html');
       return false;
     }
+    submitBtn.disabled = false;
     return true;
   } catch {
     showError('NexusPanel is not responding. Check the service and try again.');
@@ -32,6 +34,7 @@ async function verifySetupState() {
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (submitBtn.disabled) return;
   errorMsg.hidden = true;
 
   const name = document.getElementById('name').value.trim();
@@ -40,7 +43,7 @@ form.addEventListener('submit', async (event) => {
   const passwordConfirmation = document.getElementById('passwordConfirmation').value;
 
   if (name.length < 2) return showError('Enter an owner name.');
-  if (!email.includes('@')) return showError('Enter a valid email address.');
+  if (!document.getElementById('email').validity.valid) return showError('Enter a valid email address.');
   if (password.length < 12) return showError('Password must be at least 12 characters.');
   if (password !== passwordConfirmation) return showError('Passwords do not match.');
 

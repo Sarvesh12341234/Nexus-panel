@@ -9,9 +9,11 @@ cd /opt/nexuspanel
 sudo bash update/update.sh
 ```
 
-The updater works with both Git-based installations and release/source folders
-without `.git` metadata. For a non-Git installation, it downloads the configured
-release tag and overlays its tracked files in place.
+The updater works with Git checkouts and source archives. It defaults to the
+currently installed version. Set `NEXUSPANEL_UPDATE_TAG` explicitly to switch
+releases. For a source archive, the updater downloads the selected tag and
+overlays its tracked files. For a Git installation, commit or stash tracked
+changes before running the updater.
 
 These existing paths and files are preserved:
 
@@ -27,7 +29,7 @@ this avoids deleting unknown user files.
 To select a different release tag or repository:
 
 ```bash
-sudo NEXUSPANEL_UPDATE_TAG=v1.0.9 \
+sudo env NEXUSPANEL_UPDATE_TAG=v1.1.1 \
   NEXUSPANEL_REPO_URL=https://github.com/Sarvesh12341234/Nexus-panel.git \
   bash update/update.sh
 ```

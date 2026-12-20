@@ -134,7 +134,7 @@ function systemdProperties(profile, status, tier = 'maximum') {
     'NoNewPrivileges=yes',
     'PrivateTmp=yes',
     'ProtectSystem=strict',
-    `ReadWritePaths=${root}`,
+    `ReadWritePaths=${JSON.stringify(root)}`,
     'RestrictSUIDSGID=yes',
     'LockPersonality=yes',
     'UMask=0077',
@@ -154,11 +154,29 @@ function systemdProperties(profile, status, tier = 'maximum') {
   }
   if (status.controllers.includes('cpu')) properties.push('CPUWeight=100');
   if (status.controllers.includes('io')) properties.push('IOAccounting=yes', 'IOWeight=100');
+  if (status.systemdVersion >= 249 && Number(profile.port) > 0) {
+    properties.push('SocketBindDeny=1-65535');
+    const bindPorts = Array.isArray(profile.bindPorts) ? profile.bindPorts : [];
+    const allowed = new Map([[Number(profile.port), new Set(['tcp', 'udp'])]]);
+    for (const item of bindPorts) {
+      const port = Number(item?.port);
+      if (!Number.isSafeInteger(port) || port < 1 || port > 65535) continue;
+      const protocol = ['tcp', 'udp', 'both'].includes(item.protocol) ? item.protocol : '';
+      if (!protocol) continue;
+      const protocols = allowed.get(port) || new Set();
+      if (protocol === 'both' || protocol === 'tcp') protocols.add('tcp');
+      if (protocol === 'both' || protocol === 'udp') protocols.add('udp');
+      allowed.set(port, protocols);
+    }
+    for (const [port, protocols] of allowed) {
+      for (const protocol of protocols) properties.push(`SocketBindAllow=${protocol}:${port}`);
+    }
+  }
   if (tier === 'core') return properties;
 
   properties.push(
     'PrivateDevices=yes',
-    'ProtectHome=yes',
+    'ProtectHome=read-only',
     'ProtectClock=yes',
     'ProtectKernelTunables=yes',
     'ProtectKernelModules=yes',
@@ -185,29 +203,16 @@ function systemdProperties(profile, status, tier = 'maximum') {
   if (!profile.asfIdentity?.available) properties.push('PrivateUsers=yes');
   if (status.systemdVersion >= 254) properties.push('MemoryKSM=no');
   if (status.systemdVersion >= 257) properties.push('PrivatePIDs=yes');
-  if (status.systemdVersion >= 249 && Number(profile.port) > 0) {
-    properties.push('SocketBindDeny=any');
-    const bindPorts = Array.isArray(profile.bindPorts) ? profile.bindPorts : [];
-    const allowed = new Map([[Number(profile.port), new Set(['tcp', 'udp'])]]);
-    for (const item of bindPorts) {
-      const port = Number(item?.port);
-      if (!Number.isSafeInteger(port) || port < 1 || port > 65535) continue;
-      const protocol = ['tcp', 'udp', 'both'].includes(item.protocol) ? item.protocol : '';
-      if (!protocol) continue;
-      const protocols = allowed.get(port) || new Set();
-      if (protocol === 'both' || protocol === 'tcp') protocols.add('tcp');
-      if (protocol === 'both' || protocol === 'udp') protocols.add('udp');
-      allowed.set(port, protocols);
-    }
-    for (const [port, protocols] of allowed) {
-      for (const protocol of protocols) properties.push(`SocketBindAllow=${protocol}:${port}`);
-    }
-  }
   return properties;
 }
 
 function propertyArgs(properties) {
   return properties.flatMap((property) => ['--property', property]);
+}
+
+function systemdCommandArgs(command, args, version) {
+  const values = [command, ...args];
+  return version >= 254 ? values : values.map((value) => String(value).replaceAll('$', () => '$$'));
 }
 
 function preflightTiers(nativeAvailable) {
@@ -219,7 +224,8 @@ function requireLaunchIsolation(platform, status, identity) {
     throw new Error('Server launch is disabled: NexusPanel has no per-server OS isolation on this platform.');
   }
   if (!status?.preflightPassed) {
-    throw new Error('Server launch is disabled: ASF isolation preflight did not pass. Check systemd, cgroup v2, and host isolation logs.');
+    const detail = status?.failures?.map((failure) => failure.detail).filter(Boolean).join(' | ') || status?.reason || '';
+    throw new Error(`Server launch is disabled: ASF isolation preflight did not pass. ${detail || 'Check systemd, cgroup v2, and host isolation logs.'}`);
   }
   if (!identity?.available) {
     const detail = [identity?.path && `file: ${identity.path}`, identity?.error].filter(Boolean).join('; ');
@@ -269,7 +275,9 @@ function kernelStatus({ refresh = false } = {}) {
     const value = {
       capabilities: platformInfo,
       ...base,
-      available: native.available,
+      available: false,
+      preflightPassed: false,
+      nativeRequired: true,
       tier: native.available ? 'native-only' : 'process-guard',
       reason: String(versionProbe.error?.message || versionProbe.stderr || 'systemd-run unavailable').trim().slice(0, 500),
     };
@@ -285,7 +293,7 @@ function kernelStatus({ refresh = false } = {}) {
   } catch (error) {
     const value = {
       ...base,
-      available: native.available,
+      available: false,
       tier: native.available ? 'native-only' : 'process-guard',
       preflightPassed: false,
       reason: `preflight storage unavailable: ${error.message}`,
@@ -308,7 +316,9 @@ function kernelStatus({ refresh = false } = {}) {
     // The preflight must exercise the real native ASF runtime. A systemd-only
     // probe can pass while the actual sandbox is absent, which would report a
     // false security guarantee.
-    if (!native.available) {
+    if (!cgroupV2 || !controllers.includes('memory') || !controllers.includes('cpu')) {
+      failures.push({ tier: 'cgroup', detail: 'ASF requires cgroup v2 CPU and memory controllers.' });
+    } else if (!native.available) {
       failures.push({ tier: 'native', detail: `native ASF runtime unavailable${native.reason ? `: ${native.reason}` : ''}` });
     } else {
       for (const tier of preflightTiers(native.available)) {
@@ -317,12 +327,13 @@ function kernelStatus({ refresh = false } = {}) {
         const payloadArgs = payloadCommand.endsWith('/java') ? ['-version'] : [];
         const testCommand = native.binary;
         const testArgs = [
-          '--root', preflightRoot, '--port', '65535', '--tier', tier, '--', payloadCommand, ...payloadArgs,
+          '--root', preflightRoot, '--port', '65535', '--tier', tier, '--require-port-isolation', '--', payloadCommand, ...payloadArgs,
         ];
         const result = spawnSync(systemdRun, [
-          '--quiet', '--wait', '--collect', '--no-ask-password', `--unit=${unit}`,
+          '--quiet', '--pipe', '--wait', '--collect', '--no-ask-password', `--unit=${unit}`,
+          ...(systemdVersion >= 254 ? ['--expand-environment=no'] : []),
           ...propertyArgs(systemdProperties(testProfile, base, tier)),
-          '--', testCommand, ...testArgs,
+          '--', ...systemdCommandArgs(testCommand, testArgs, systemdVersion),
         ], { encoding: 'utf8', timeout: 15000 });
         if (result.status === 0) {
           selected = tier;
@@ -348,12 +359,12 @@ function kernelStatus({ refresh = false } = {}) {
   return value;
 }
 
-// eslint-disable-next-line no-unused-vars -- signature kept for call sites that pass options
 function wrapCommand(command, args, profile, options = {}) {
   if (process.platform !== 'linux') requireLaunchIsolation(process.platform, null, null);
 
   const status = kernelStatus();
   const native = status.native;
+  if (!status.preflightPassed) requireLaunchIsolation(process.platform, status, null);
   const identity = ensureServerIdentity(profile, native.available ? native.binary : '');
   requireLaunchIsolation(process.platform, status, identity);
   // The native ASF runtime is the enforcement boundary. A systemd-only
@@ -384,6 +395,7 @@ function wrapCommand(command, args, profile, options = {}) {
   const nativeArgs = [
     '--root', profile.serverRoot,
     '--port', String(Number(profile.port) || 25565),
+    '--require-port-isolation',
     '--tier', status.tier === 'maximum' ? 'maximum' : status.tier === 'compatible' ? 'compatible' : 'core',
     '--uid', String(identity.uid), '--gid', String(identity.gid),
     ...bindPorts.flatMap(({ port, protocol }) => [
@@ -392,15 +404,18 @@ function wrapCommand(command, args, profile, options = {}) {
     ]),
     '--', command, ...args,
   ];
-  clearStaleUnits(profile.serverId, spawnSync);
+  if (!options.installing) clearStaleUnits(profile.serverId, spawnSync);
   launchSequence = (launchSequence + 1) % 1000000;
   const unit = [
-    'asf',
+    options.installing ? 'asf-install' : 'asf',
     String(profile.serverId).replace(/[^a-z0-9_.-]/gi, '-'),
     process.pid,
     Date.now().toString(36),
     launchSequence,
   ].join('-');
+  const environment = spawnOptions({}, profile).env;
+  const environmentArgs = ['ASF', 'ASF_CPU_CORES', 'ASF_MEMORY_MB', 'ASF_SCOPE', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME']
+    .map((key) => `--setenv=${key}=${environment[key]}`);
   return {
     command: 'systemd-run',
     args: [
@@ -408,11 +423,13 @@ function wrapCommand(command, args, profile, options = {}) {
       '--pipe',
       '--wait',
       '--collect',
+      ...(status.systemdVersion >= 254 ? ['--expand-environment=no'] : []),
       `--unit=${unit}`,
+      ...environmentArgs,
       ...propertyArgs(systemdProperties(launchProfile, status, status.tier)),
+      ...(options.installing ? ['--property=RuntimeMaxSec=15min'] : []),
       '--',
-      nativeCommand,
-      ...nativeArgs,
+      ...systemdCommandArgs(nativeCommand, nativeArgs, status.systemdVersion),
     ],
     unit: `${unit}.service`,
     engine: 'asf-kernel+cgroup-v2',

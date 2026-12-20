@@ -15,12 +15,17 @@ async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-restart-test-'));
   const bin = path.join(root, 'bin');
   const marker = path.join(root, 'recovered-unit-active');
+  const polls = path.join(root, 'live-polls');
   const systemctl = path.join(bin, 'systemctl');
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(marker, 'active');
   fs.writeFileSync(systemctl, `#!/bin/sh
 case "$1" in
   list-units)
+    if [ -n "$NEXUSPANEL_TEST_UNIT_POLL_MARKER" ]; then
+      echo poll >> "$NEXUSPANEL_TEST_UNIT_POLL_MARKER"
+      sleep 0.15
+    fi
     if [ -f "$NEXUSPANEL_TEST_UNIT_MARKER" ]; then
       printf 'asf-987654-test.service loaded active running NexusPanel test unit\\n'
     fi
@@ -39,6 +44,20 @@ esac
 
   const runtime = require('../backend/runtime');
   try {
+    process.env.NEXUSPANEL_TEST_UNIT_POLL_MARKER = polls;
+    const firstPoll = runtime.runtimeStatusSnapshot();
+    const secondPoll = runtime.runtimeStatusSnapshot();
+    const firstCompleted = await Promise.race([
+      firstPoll.then(() => 'systemctl'),
+      new Promise((resolve) => setTimeout(() => resolve('timer'), 10)),
+    ]);
+    assert.equal(firstCompleted, 'timer', 'live status must leave the event loop responsive');
+    const [firstSnapshot, secondSnapshot] = await Promise.all([firstPoll, secondPoll]);
+    assert.equal(firstSnapshot, secondSnapshot);
+    assert.equal(runtime.runtimeStatus(987654, firstSnapshot), 'online');
+    assert.equal(fs.readFileSync(polls, 'utf8'), 'poll\n');
+    delete process.env.NEXUSPANEL_TEST_UNIT_POLL_MARKER;
+
     const response = runtime.restartServer(
       { id: 987654, executable_path: '' },
       { key: 'paper', name: 'Paper' },

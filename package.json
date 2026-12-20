@@ -13,7 +13,7 @@
     "service:install": "node backend/service.js install",
     "service:uninstall": "node backend/service.js uninstall",
     "service:status": "node backend/service.js status",
-    "service:logs": "journalctl -u nexuspanel -f",
+    "service:logs": "node backend/service.js logs",
     "cli": "node backend/cli.js",
     "update": "bash update/update.sh",
     "test": "npm run test:auth && npm run test:ai && npm run test:v3 && npm run test:security && npm run test:advanced && npm run test:process && npm run test:tebex && npm run test:exploit && npm run test:database && npm run test:asf && npm run test:wake && npm run test:update && npm run test:performance",

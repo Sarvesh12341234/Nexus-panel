@@ -1569,6 +1569,7 @@ async function renderUploadSessions() {
   const server = activeServer();
   if (!server || !elements.uploadSessionList) return;
   const data = await api(`/api/servers/${server.id}/files/uploads`).catch(() => ({ uploads: [] }));
+  if (activeServer()?.id !== server.id) return;
   const uploads = data.uploads || [];
   elements.uploadPanel.hidden = !uploads.length && !currentUpload.path;
   const existing = new Map([...elements.uploadSessionList.querySelectorAll('[data-upload-path]')]
@@ -1980,7 +1981,13 @@ async function uploadFile(server, file, destinationPath, onProgress) {
   for (let offset = 0; offset < file.size; offset += UPLOAD_CHUNK_SIZE) {
     chunks.push({ offset, end: Math.min(offset + UPLOAD_CHUNK_SIZE, file.size), uploaded: false, loaded: 0 });
   }
-  const uploadedRanges = Array.isArray(status.uploadedChunks) ? status.uploadedChunks : [];
+  let uploadedRanges = Array.isArray(status.uploadedChunks) ? status.uploadedChunks : [];
+  // Without a whole-file digest, matching size and name cannot prove that a
+  // prior partial belongs to this file. Start over instead of mixing bytes.
+  if (!fileSha256 && uploadedRanges.length) {
+    await api(`/api/servers/${server.id}/files/upload-session?path=${encodeURIComponent(destinationPath)}`, { method: 'DELETE' });
+    uploadedRanges = [];
+  }
   for (const chunk of chunks) {
     const exact = uploadedRanges.some((range) => Number(range.start) <= chunk.offset && Number(range.end) >= chunk.end);
     if (exact) {
@@ -2153,18 +2160,22 @@ function renderStats() {
 }
 
 function renderView() {
-  document.querySelectorAll('.nav-item[data-view]').forEach((button) => {
-    button.hidden = !canView(button.dataset.view);
-  });
   if (!canView(state.activeView)) state.activeView = firstAllowedView();
   localStorage.setItem('nexusActiveView', state.activeView);
   document.querySelectorAll('.view-section').forEach((section) => {
     section.hidden = section.id !== `view-${state.activeView}`;
   });
   let activeNavigationButton = null;
-  document.querySelectorAll('.nav-item').forEach((button) => {
-    button.classList.toggle('is-active', button.dataset.view === state.activeView);
-    if (button.dataset.view === state.activeView) activeNavigationButton = button;
+  document.querySelectorAll('.nav-item[data-view]').forEach((button) => {
+    button.hidden = !canView(button.dataset.view);
+    const active = button.dataset.view === state.activeView;
+    button.classList.toggle('is-active', active);
+    if (active) {
+      button.setAttribute('aria-current', 'page');
+      activeNavigationButton = button;
+    } else {
+      button.removeAttribute('aria-current');
+    }
   });
   if (document.body.dataset.navLayout === 'top') {
     activeNavigationButton?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -3005,6 +3016,8 @@ async function renderFiles() {
     if (elements.filePreview) elements.filePreview.hidden = true;
   }
   if (query && query.length < 2) {
+    clearFileSkeleton();
+    updateFileStatusBar([]);
     elements.fileList.innerHTML = '<p class="empty-state">Enter at least two characters to search this server.</p>';
     if (elements.fileSearchStatus) {
       elements.fileSearchStatus.hidden = false;
@@ -3087,8 +3100,8 @@ async function renderFiles() {
         // Avoid replacing editor content (and losing the caret) when the file
         // has not changed since the last render. Unsaved local edits are never
         // silently overwritten by a background refresh.
+        elements.fileEditor.hidden = false;
         if (!sameFile || (!editorDirty && changedOnDisk)) {
-          elements.fileEditor.hidden = false;
           elements.fileEditor.path.value = data.path;
           elements.fileEditor.content.value = data.content;
           elements.fileEditor.dataset.dirty = '0';
@@ -5116,7 +5129,6 @@ async function refresh({ keepView = true } = {}) {
       return;
     }
 
-    renderAuth();
     renderAccount();
     renderView();
     renderStats();
@@ -5187,6 +5199,12 @@ function setView(view) {
   const shellScroll = currentShellScroll();
   state.shellScroll = shellScroll;
   state.activeView = view;
+  if (view !== 'files' && fileSearchController) {
+    fileRenderToken += 1;
+    fileSearchController.abort();
+    fileSearchController = null;
+    clearFileSkeleton();
+  }
   if (view !== 'tebex') {
     tebexRenderRequestId += 1;
     closeTebexStream();

@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix='nexuspanel-smoke-', dir='/tmp') as temp
         (panel / directory).mkdir(parents=True, exist_ok=True)
     varlib = root / 'varlib'
     varlib.mkdir()
-    installer = (repo / 'installers/nexuspanel-normal-v1.0.0-linux-installer.sh').read_text()
+    installer = (repo / 'installers/nexuspanel-normal-v1.1.1-linux-installer.sh').read_text()
     function = installer.split('repair_install_permissions() {', 1)[1].split('\n}\n', 1)[0]
     function = 'repair_install_permissions() {' + function + '\n}\n'
     function = function.replace('/var/lib/nexuspanel', str(varlib)).replace('/usr/local/bin/nexuspanel', str(root / 'cli'))
@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix='nexuspanel-smoke-', dir='/tmp') as temp
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    env = {**os.environ, 'PORT': str(port), 'NEXUSPANEL_DATA_ROOT': str(varlib),
+    env = {**os.environ, 'PORT': str(port), 'NEXUSPANEL_BIND_HOST': '127.0.0.1', 'NEXUSPANEL_DATA_ROOT': str(varlib),
            'NEXUSPANEL_DATA_DIR': str(panel / 'data'), 'NEXUSPANEL_OWNER_EMAIL': 'smoke@example.test',
            'NEXUSPANEL_OWNER_PASSWORD': 'Disposable-test-password-123!', 'HOME': str(root)}
     def drop_privileges():
@@ -98,6 +98,45 @@ with tempfile.TemporaryDirectory(prefix='nexuspanel-smoke-', dir='/tmp') as temp
             prefix = '/api/servers/' + str(server['server']['id'])
             call('POST', prefix + '/files/mkdir', {'path': 'sample'})
             call('PUT', prefix + '/files', {'path': 'sample/example.txt', 'content': 'hello world'})
+            backup_dir = varlib / 'backups' / str(server['server']['id'])
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            os.chown(backup_dir, account.pw_uid, account.pw_gid)
+            invalid = backup_dir / 'invalid.zip'
+            invalid.write_bytes(b'invalid ZIP')
+            try:
+                call('POST', prefix + '/backups/restore', {'name': invalid.name})
+                raise AssertionError('Invalid backup should be rejected')
+            except urllib.error.HTTPError as error:
+                assert error.code == 400
+            existing, _ = call('GET', prefix + '/files?path=sample/example.txt')
+            assert existing['content'] == 'hello world', 'Failed restore must preserve existing server files'
+            invalid.unlink()
+            backup, _ = call('POST', prefix + '/backups', {})
+            job = backup['job']
+            for _ in range(100):
+                job, _ = call('GET', prefix + '/backups/operations/' + job['id'])
+                job = job['job']
+                if job['status'] != 'running':
+                    break
+                time.sleep(.1)
+            assert job['status'] == 'complete', job
+            call('PUT', prefix + '/files', {'path': 'sample/example.txt', 'content': 'changed'})
+            call('POST', prefix + '/backups/restore', {'name': job['result']['backup']['name']})
+            restored, _ = call('GET', prefix + '/files?path=sample/example.txt')
+            assert restored['content'] == 'hello world'
+            archive, _ = call('POST', prefix + '/files/archive', {'paths': ['sample/example.txt']})
+            call('POST', prefix + '/files/mkdir', {'path': 'extracted'})
+            extracted, _ = call('POST', prefix + '/files/extract', {'paths': [archive['archive']], 'destination': 'extracted'})
+            job = extracted['job']
+            for _ in range(100):
+                job, _ = call('GET', prefix + '/operations/' + job['id'])
+                job = job['job']
+                if job['status'] != 'running':
+                    break
+                time.sleep(.1)
+            assert job['status'] == 'complete', job
+            extracted_file, _ = call('GET', prefix + '/files?path=extracted/sample/example.txt')
+            assert extracted_file['content'] == 'hello world'
             bulk = panel / 'servers' / '1-smoke-test' / 'sample' / 'bulk'
             bulk.mkdir()
             os.chown(bulk, account.pw_uid, account.pw_gid)

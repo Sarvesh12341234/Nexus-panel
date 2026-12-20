@@ -1,11 +1,11 @@
-# NexusPanel 1.1.0 (preview)
+# NexusPanel 1.1.2 (development)
 
 NexusPanel is a Minecraft server management panel with a web console, file
 manager, backups, server configuration, and local repair tools. Linux game
 servers run under the ASF (Advanced Sandbox Fabric) isolation system, using
 per-server identities and kernel controls.
 
-## What's new in 1.1.0
+## What's in the current version
 
 - Streaming AI chat, provider reasoning where supplied, custom API endpoints,
   OpenCode CLI integration, and a mobile fullscreen workspace.
@@ -24,44 +24,49 @@ per-server identities and kernel controls.
 
 ## Install on a Linux VPS
 
-Use a supported systemd-based Linux host. The installer installs dependencies,
-downloads the panel and its Git LFS model, sets up the service, and prints a
-first-run setup URL. It installs the local Needle repair runtime by default.
+Use a supported systemd-based Linux host. The latest published installer is
+v1.1.1. It installs dependencies, sets up the service, and installs the local
+Needle repair runtime by default. For the current development checkout, use the
+manual setup below.
 
 **Normal edition:**
 
 ```bash
-curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/download/v1.1.0/nexuspanel-normal-v1.1.0-linux-installer.sh -o nexuspanel-install.sh
+curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/download/v1.1.1/nexuspanel-normal-v1.1.1-linux-installer.sh -o nexuspanel-install.sh
 sudo bash nexuspanel-install.sh
 ```
 
 **Host edition:**
 
 ```bash
-curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/download/v1.1.0/nexuspanel-host-v1.1.0-linux-installer.sh -o nexuspanel-host-install.sh
+curl -fsSL https://github.com/Sarvesh12341234/Nexus-panel/releases/download/v1.1.1/nexuspanel-host-v1.1.1-linux-installer.sh -o nexuspanel-host-install.sh
 sudo bash nexuspanel-host-install.sh
 ```
 
-Open the setup URL printed by the installer to create the owner account. The
+Run `sudo nexuspanel setup-url` to get the single-use owner setup link. Replace
+`YOUR_VPS_IP` with the address of your panel. The
 panel listens on port **3000** by default; configure your firewall and reverse
 proxy for your deployment. To skip the optional Needle runtime, run the
 installer with `sudo env NEXUSPANEL_INSTALL_AI=no bash nexuspanel-install.sh`.
 
-The release installers use the `v1.1.0` source tag by default. The Linux panel
+The release installers use the `v1.1.1` source tag by default. The Linux panel
 service currently runs as root to provision separate locked server identities
 and ACLs; game servers run under those separate identities. Starts fail closed
 when the required ASF isolation or identity checks do not succeed.
 
 ## Requirements
 
-- Linux with systemd for isolated game-server execution.
+- Linux with systemd, cgroup v2 CPU and memory controllers, Landlock ABI 3+, and
+  kernel-enforced TCP and UDP port isolation for isolated game-server execution.
+  On kernels without native UDP bind controls, systemd's cgroup BPF socket-bind
+  policy must be available. ASF verifies both protocols before launching games.
 - Node.js `>=22.5.0` and `<25`, and npm `>=10` for manual installation.
 - Git LFS for the bundled model, Python 3 and a virtual environment for
   Needle, a C compiler for ASF, and POSIX ACL tools. The installer attempts
   to install the required packages.
-- Windows can run the panel for management, but game-server starts are
-  disabled until equivalent per-server isolation is available. Run
-  [`install.bat`](install.bat) from a checkout with Node.js installed.
+- Windows can run the panel for management. Game-server execution and automated
+  Forge installation require ASF on Linux. Run [`install.bat`](install.bat)
+  from a Windows checkout with Node.js installed, then run `npm start`.
 
 ## Features
 
@@ -110,11 +115,15 @@ sudo nexuspanel status
 sudo nexuspanel logs
 sudo nexuspanel doctor
 sudo nexuspanel asf status
+sudo nexuspanel asf rebuild
 sudo nexuspanel restart
 sudo nexuspanel setup-url       # only before the first owner is created
 sudo nexuspanel update
 nexuspanel help
 ```
+
+`nexuspanel permissions repair` repairs panel-managed storage. ASF verifies
+and repairs server ACLs when each stopped server starts.
 
 The updater preserves server files, panel data, backups, and configuration.
 See [updater documentation](update/README.md) for details and tag overrides.
@@ -148,8 +157,19 @@ npm run foreground
 ```
 
 For a Linux systemd service, run `sudo npm run service:install` and then
-`sudo nexuspanel setup-url`. The repair model needs the pinned Python runtime;
+`sudo nexuspanel setup-url`. To configure the port on the first installation,
+run `sudo env PORT=8080 npm run service:install`. The repair model needs the pinned Python runtime;
 see the [Needle documentation](ai/needle2/README.md) for setup and evaluation.
+
+To install all Linux dependencies and the service from this checkout, run:
+
+```bash
+sudo env NEXUSPANEL_REF=local NEXUSPANEL_INSTALL_DIR="$PWD" \
+  bash installers/nexuspanel-normal-v1.1.1-linux-installer.sh
+```
+
+For the host edition, use `installers/nexuspanel-host-v1.1.1-linux-installer.sh`
+with the same variables.
 
 ## Testing and project layout
 

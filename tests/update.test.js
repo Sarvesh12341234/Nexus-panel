@@ -119,6 +119,36 @@ try {
   assert.equal(JSON.parse(fs.readFileSync(path.join(gitInstall, 'package.json'), 'utf8')).version, '1.0.4');
   assert.equal(fs.readFileSync(path.join(gitInstall, 'backend', 'marker.js'), 'utf8'), 'module.exports = "new";\n');
 
+  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'nexuspanel-update-fixture', version: '1.0.5' }));
+  fs.writeFileSync(path.join(source, 'backend', 'new-in-update.js'), 'module.exports = 1;\n');
+  run('git', ['-C', source, 'add', '.']);
+  run('git', ['-C', source, 'commit', '-qm', 'release with failing dependency install']);
+  run('git', ['-C', source, 'tag', 'v1.0.5']);
+  run('git', ['-C', source, 'push', '-q', 'origin', 'HEAD:main', '--tags']);
+
+  const stubBin = path.join(root, 'stub-bin');
+  fs.mkdirSync(stubBin);
+  fs.writeFileSync(path.join(stubBin, 'npm'), '#!/bin/sh\n[ "$(node -p \'require("./package.json").version\')" != 1.0.5 ]\n', { mode: 0o755 });
+  const failureEnv = {
+    ...process.env,
+    PATH: [stubBin, path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter),
+    NEXUSPANEL_DIR: install,
+    NEXUSPANEL_UPDATE_TAG: 'v1.0.5',
+    NEXUSPANEL_SERVICE_NAME: `nexuspanel-fixture-${process.pid}-${path.basename(root)}`,
+    NEXUSPANEL_UPDATE_BACKUP_DIR: path.join(install, 'custom update snapshots'),
+  };
+  assert.throws(() => run('bash', [updater, remote], { cwd: install, env: failureEnv }), /Restoring the previous code snapshot/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(install, 'package.json'), 'utf8')).version, '1.0.4');
+  assert.equal(fs.existsSync(path.join(install, 'backend', 'new-in-update.js')), false);
+  assert.equal(fs.readFileSync(path.join(install, 'servers', 'world', 'level.dat'), 'utf8'), 'keep world');
+
+  fs.appendFileSync(path.join(gitInstall, 'backend', 'marker.js'), '// local edit\n');
+  assert.throws(() => run('bash', [updater, remote], {
+    cwd: gitInstall,
+    env: { ...failureEnv, NEXUSPANEL_DIR: gitInstall, NEXUSPANEL_UPDATE_BACKUP_DIR: path.join(gitInstall, 'update', 'backups') },
+  }), /Local tracked changes/);
+  assert.match(fs.readFileSync(path.join(gitInstall, 'backend', 'marker.js'), 'utf8'), /local edit/);
+
   console.log('Update test passed: bare GitHub version tags and non-Git updates work while user data is preserved.');
 } finally {
   // Git object files are read-only on Windows, so a plain recursive delete can

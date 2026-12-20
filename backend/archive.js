@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const crypto = require('node:crypto');
 const { Transform, Writable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
@@ -65,11 +66,11 @@ async function writeBuffer(file, buffer) {
 }
 
 async function createZip(root, relativePaths, outputPath, options = {}) {
-  const requested = relativePaths.length ? relativePaths : [''];
+  const requested = relativePaths;
   const entries = [];
   for (const item of requested) entries.push(...await collectEntries(root, item));
 
-  const temporary = `${outputPath}.${process.pid}.${Date.now()}.partial`;
+  const temporary = `${outputPath}.${crypto.randomUUID()}.partial`;
   const central = [];
   let output;
   let offset = 0n;
@@ -95,12 +96,19 @@ async function createZip(root, relativePaths, outputPath, options = {}) {
 
   try {
     await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
-    output = await fs.promises.open(temporary, 'w', 0o600);
+    output = await fs.promises.open(temporary, 'wx', 0o600);
     for (const entry of entries) {
       let sourceFile;
       try {
-        sourceFile = await fs.promises.open(entry.absolute, 'r');
+        sourceFile = await fs.promises.open(entry.absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+        const opened = await sourceFile.stat();
+        if (!opened.isFile() || opened.dev !== entry.stats.dev || opened.ino !== entry.stats.ino) {
+          await sourceFile.close();
+          skipped += 1;
+          continue;
+        }
       } catch (error) {
+        await sourceFile?.close().catch(() => {});
         if (transientFileError(error)) {
           skipped += 1;
           continue;

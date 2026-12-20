@@ -167,6 +167,8 @@ function findServerRoot(server) {
 
 function ensureServerDirs(server) {
   const root = findServerRoot(server);
+  if (root === serversRoot) throw new Error('Server storage root must be a dedicated directory.');
+  if (fs.existsSync(root) && fs.realpathSync(root) !== root) throw new Error('Server directory symlinks are blocked.');
   fs.mkdirSync(root, { recursive: true });
   return root;
 }
@@ -174,7 +176,10 @@ function ensureServerDirs(server) {
 function pluginTarget(server, kind, fileName) {
   const root = ensureServerDirs(server);
   const cleanName = path.basename(String(fileName || '').replaceAll('\\', '/'));
-  if (!cleanName || cleanName !== fileName) throw new Error('Plugin file name must be a plain file name.');
+  if (!cleanName || cleanName !== fileName || ['.', '..'].includes(cleanName) || /[:<>"|?*\u0000-\u001f]/.test(cleanName)
+      || (process.platform === 'win32' && (/[. ]$/.test(cleanName) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleanName)))) {
+    throw new Error('Plugin file name must be a plain file name.');
+  }
 
   const targetDir = kind === 'resource-pack'
     ? path.join(root, 'packs', 'resource_packs')
@@ -184,10 +189,20 @@ function pluginTarget(server, kind, fileName) {
         ? path.join(root, 'mods')
         : path.join(root, 'plugins');
 
-  fs.mkdirSync(assertInside(root, targetDir), { recursive: true });
+  let cursor = root;
+  for (const part of path.relative(root, targetDir).split(path.sep)) {
+    cursor = assertInside(root, path.join(cursor, part));
+    const existing = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory()) throw new Error('Plugin storage must be a regular directory.');
+    if (!existing) fs.mkdirSync(cursor);
+    if (fs.realpathSync(cursor) !== cursor) throw new Error('Plugin storage symlinks are blocked.');
+  }
+  const absolutePath = assertInside(root, path.join(targetDir, cleanName));
+  const existing = fs.lstatSync(absolutePath, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || existing.nlink > 1)) throw new Error('Plugin destination must be a regular, unlinked file.');
 
   return {
-    absolutePath: assertInside(root, path.join(targetDir, cleanName)),
+    absolutePath,
     relativePath: path.relative(root, path.join(targetDir, cleanName)).replaceAll('\\', '/'),
   };
 }

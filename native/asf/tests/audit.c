@@ -75,6 +75,16 @@ int main(int argc, char **argv) {
     result("bind-unassigned-port", 1, "socket unavailable");
   }
 
+  sock = socket(AF_INET, SOCK_DGRAM, 0);
+  if (sock >= 0) {
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(12345) };
+    rc = bind(sock, (struct sockaddr *)&addr, sizeof(addr));
+    result("bind-unassigned-udp-port", rc < 0, rc < 0 ? "denied" : "BIND SUCCEEDED");
+    close(sock);
+  } else {
+    result("bind-unassigned-udp-port", 1, "socket unavailable");
+  }
+
   /* 9. no_new_privs must be set. */
   int nnp = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
   result("no-new-privs", nnp == 1, nnp == 1 ? "set" : "NOT SET");
@@ -86,6 +96,6 @@ int main(int argc, char **argv) {
     fprintf(stderr, "ASF audit FAILED: %d escape(s) succeeded.\n", failures);
     return 1;
   }
-  printf("ASF audit: all %d escape attempts blocked.\n", 10);
+  printf("ASF audit: all %d escape attempts blocked.\n", 11);
   return 0;
 }

@@ -10,6 +10,8 @@ const {
   install,
   logsService,
   changePort,
+  configuredPanelPort,
+  configuredServiceUser,
   componentAction,
   restartService,
   serviceName,
@@ -57,19 +59,25 @@ Usage:
 Service: ${serviceName}`);
 }
 
-function setupUrl() {
+function setupUrl({ ifNeeded = false } = {}) {
   const { getUserCount } = loadCliDatabase();
   const dataDir = path.join(__dirname, '..', 'data');
   const tokenPath = path.join(dataDir, 'setup_token');
-  if (getUserCount() > 0) throw new Error('Initial setup is already complete.');
+  if (getUserCount() > 0) {
+    if (!ifNeeded) throw new Error('Initial setup is already complete.');
+    fs.rmSync(tokenPath, { force: true });
+    console.log('Initial setup is already complete.');
+    return;
+  }
   let token = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, 'utf8').trim() : '';
-  if (!token) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
     token = crypto.randomBytes(32).toString('base64url');
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(tokenPath, token, { mode: 0o600 });
   }
-  const port = Number(process.env.PORT || 3000);
-  console.log(`Setup URL: http://YOUR_VPS_IP:${port}/setup.html?token=${token}`);
+  const port = configuredPanelPort();
+  const host = process.platform === 'linux' ? 'YOUR_VPS_IP' : 'localhost';
+  console.log(`Setup URL: http://${host}:${port}/setup.html#token=${token}`);
 }
 
 
@@ -195,14 +203,18 @@ async function main() {
     console.log(`NexusPanel ${require('../package.json').version}`);
     return;
   }
-  if (command === 'setup-url') return setupUrl();
+  if (command === 'setup-url') return setupUrl({ ifNeeded: process.argv.includes('--if-needed') });
   if (command === 'permissions' && ['audit', 'repair'].includes(process.argv[3])) {
     const { audit, repair } = require('./permission_repair');
     const root = path.join(__dirname, '..');
     const servers = path.join(root, 'servers');
     const mutable = ['data', 'servers', 'software', 'backups', 'backupfolder'].map((name) => path.join(root, name)).filter((target) => fs.existsSync(target));
-    const targets = [...mutable, ...(fs.existsSync(servers) ? fs.readdirSync(servers, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(servers, e.name)) : [])];
-    const output = targets.map((target) => process.argv[3] === 'repair' ? repair(target, { owner: process.platform === 'win32' ? null : require('os').userInfo().username }) : audit(target));
+    const repairing = process.argv[3] === 'repair';
+    const targets = repairing ? mutable.filter((target) => target !== servers) : mutable;
+    const output = targets.map((target) => repairing
+      ? repair(target, { owner: process.platform === 'win32' ? null : configuredServiceUser() })
+      : audit(target));
+    if (repairing && output.some((result) => !result.ok)) process.exitCode = 1;
     console.log(JSON.stringify(output, null, 2));
     return;
   }

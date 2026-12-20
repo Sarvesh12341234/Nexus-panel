@@ -111,8 +111,8 @@ function encodeSession(id) {
 }
 
 function decodeSession(cookieValue) {
-  const [id, signature] = String(cookieValue || '').split('.');
-  if (!id || !signature) return null;
+  const [id, signature, extra] = String(cookieValue || '').split('.');
+  if (!id || !signature || extra !== undefined) return null;
   const provided = Buffer.from(signature);
   const expected = Buffer.from(sign(id));
   return provided.length === expected.length && crypto.timingSafeEqual(provided, expected) ? id : null;
@@ -126,9 +126,11 @@ function parseCookies(header) {
     .reduce((cookies, item) => {
       const index = item.indexOf('=');
       if (index === -1) return cookies;
-      cookies[item.slice(0, index)] = decodeURIComponent(item.slice(index + 1));
+      const name = item.slice(0, index);
+      try { cookies[name] = decodeURIComponent(item.slice(index + 1)); }
+      catch { /* Malformed unrelated cookies must not invalidate a valid session. */ }
       return cookies;
-    }, {});
+    }, Object.create(null));
 }
 
 function publicUser(user) {
@@ -333,6 +335,7 @@ module.exports = {
   hasPermission,
   normalizePermissionKeys,
   passwordPolicyError,
+  parseCookies,
   permissionKeysForUser,
   publicUser,
   requireAccess,

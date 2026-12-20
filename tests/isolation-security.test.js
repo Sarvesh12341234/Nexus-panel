@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { preflightTiers, requireLaunchIsolation, systemdProperties } = require('../backend/asf');
-const { beginLiveServerFileOperation, beginServerFileOperation, startServer } = require('../backend/runtime');
+const { beginExclusiveServerFileOperation, beginLiveServerFileOperation, beginServerFileOperation, startServer } = require('../backend/runtime');
 const { directoryTree, serverTreeAccessFindArgs, traversalPaths } = require('../backend/asf_identity');
 const { bundledJavaBinary } = require('../backend/java_runtime');
 const { diagnoseRuntime } = require('../backend/repair_knowledge');
@@ -41,6 +41,14 @@ assert.ok(gameUnitProperties.includes('SystemCallErrorNumber=EPERM'));
 assert.ok(gameUnitProperties.includes('RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK'));
 assert.ok(gameUnitProperties.includes('SocketBindAllow=udp:19132'));
 assert.ok(gameUnitProperties.includes('SocketBindAllow=tcp:19132'));
+for (const tier of ['compatible', 'core']) {
+  const properties = systemdProperties({
+    serverRoot: '/servers/1-test', port: 25565, memoryMaxMb: 1024, cpuQuotaPercent: 100,
+  }, { systemdVersion: 249, controllers: [], cgroupV2: true }, tier);
+  assert.ok(properties.includes('SocketBindDeny=1-65535'), `Port isolation is required at the ${tier} tier`);
+  assert.ok(properties.includes('SocketBindAllow=tcp:25565'));
+  assert.ok(properties.includes('SocketBindAllow=udp:25565'));
+}
 assert.throws(
   () => beginLiveServerFileOperation(987632),
   /Live file operations require the server to be running/,
@@ -156,6 +164,12 @@ assert.throws(
 );
 release();
 release();
+const exclusiveRelease = beginExclusiveServerFileOperation(serverId);
+assert.throws(() => beginServerFileOperation(serverId), /storage operation is in progress/);
+assert.throws(() => beginExclusiveServerFileOperation(serverId), /active file operation/);
+assert.throws(() => startServer({ id: serverId, executable_path: '' }, {}), /file-manager operation is active/);
+exclusiveRelease();
+exclusiveRelease();
 assert.throws(
   () => startServer({ id: serverId, executable_path: '' }, {}),
   /Install server software before starting/,

@@ -9,8 +9,8 @@ function isRoot() {
   return typeof process.getuid !== 'function' || process.getuid() === 0;
 }
 
-function sudoInstall() {
-  const result = spawnSync('sudo', [process.execPath, require.resolve('./service'), 'install'], {
+function sudoService(command) {
+  const result = spawnSync('sudo', [process.execPath, require.resolve('./service'), command], {
     cwd: process.cwd(),
     stdio: 'inherit',
   });
@@ -32,10 +32,7 @@ function main() {
   if (current.installed) {
     if (!current.active) {
       if (isRoot()) startService();
-      else if (!sudoInstall()) {
-        console.log(`Service exists but is stopped. Run: sudo systemctl start ${serviceName}`);
-        return;
-      }
+      else if (!sudoService('start')) throw new Error(`Service is stopped. Run: sudo systemctl start ${serviceName}`);
     }
     console.log(`NexusPanel is running in background as system service: ${serviceName}`);
     console.log(`Logs: journalctl -u ${serviceName} -f`);
@@ -44,14 +41,16 @@ function main() {
 
   if (isRoot()) {
     install({ start: true });
-  } else if (!sudoInstall()) {
-    console.log('Could not install the background service automatically.');
-    console.log('Run: sudo npm run service:install');
-    console.log('Or run foreground mode: npm run foreground');
-    return;
+  } else if (!sudoService('install')) {
+    throw new Error('Could not install the service. Run sudo npm run service:install or use npm run foreground.');
   }
 
   console.log(`NexusPanel installed as ${serviceName} and will auto-start after VPS reboot.`);
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

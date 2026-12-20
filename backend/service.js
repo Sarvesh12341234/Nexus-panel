@@ -5,6 +5,7 @@ const { spawnSync } = require('node:child_process');
 const { assertSupportedNode } = require('./node_version');
 
 const serviceName = process.env.NEXUSPANEL_SERVICE_NAME || 'nexuspanel';
+if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,180}$/.test(serviceName)) throw new Error('Invalid NexusPanel service name.');
 const hostAgentServiceName = `${serviceName}-host-agent`;
 const asfServiceName = `${serviceName}-asf`;
 const repoRoot = path.resolve(__dirname, '..');
@@ -41,6 +42,14 @@ function serviceGroup(user) {
   if (user === 'root') return 'root';
   const result = spawnSync('id', ['-gn', user], { encoding: 'utf8' });
   return result.status === 0 ? result.stdout.trim() || user : user;
+}
+
+function configuredServiceUser() {
+  if (process.env.NEXUSPANEL_SERVICE_USER) return serviceUser();
+  if (fs.existsSync(servicePath)) {
+    return fs.readFileSync(servicePath, 'utf8').match(/^User=([^\r\n]+)$/m)?.[1].trim() || 'root';
+  }
+  return serviceUser();
 }
 
 function ensureRuntimePermissions() {
@@ -80,6 +89,25 @@ function ensureRuntimePermissions() {
   }
 }
 
+function unitValue(value, { command = false } = {}) {
+  const text = String(value);
+  if (/[\r\n\0]/.test(text)) throw new Error('Invalid newline or NUL in NexusPanel service configuration.');
+  const escaped = text.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%');
+  return `"${command ? escaped.replaceAll('$', () => '$$') : escaped}"`;
+}
+
+function configuredPanelPort() {
+  const oldPort = fs.existsSync(servicePath) ? fs.readFileSync(servicePath, 'utf8').match(/^Environment=PORT=(\d+)$/m)?.[1] : null;
+  const port = Number(process.env.PORT || oldPort || 3000);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Panel port must be between 1 and 65535.');
+  return port;
+}
+
+function unitWorkingDirectory() {
+  if (/[\r\n\0]|\\$|\s$/.test(repoRoot)) throw new Error('Invalid NexusPanel service working directory.');
+  return repoRoot.replaceAll('%', '%%');
+}
+
 function serviceContent() {
   const user = serviceUser();
   const group = serviceGroup(user);
@@ -94,16 +122,16 @@ After=${hostAgentServiceName}.service ${asfServiceName}.service
 
 [Service]
 Type=simple
-WorkingDirectory=${repoRoot}
-ExecStart=${nodePath} ${path.join(repoRoot, 'backend', 'index.js')}
+WorkingDirectory=${unitWorkingDirectory()}
+ExecStart=${unitValue(nodePath, { command: true })} ${unitValue(path.join(repoRoot, 'backend', 'index.js'), { command: true })}
 Restart=always
 RestartSec=3
 Environment=NODE_ENV=production
 Environment=NEXUSPANEL_SERVICE=1
 EnvironmentFile=-/etc/nexuspanel/database.env
-${process.env.NEXUSPANEL_DATA_DIR ? `Environment=NEXUSPANEL_DATA_DIR=${process.env.NEXUSPANEL_DATA_DIR}\n` : ''}${process.env.NEXUSPANEL_DATA_ROOT ? `Environment=NEXUSPANEL_DATA_ROOT=${process.env.NEXUSPANEL_DATA_ROOT}\n` : ''}
-Environment=NEXUSPANEL_EDITION=${edition}
-Environment=PORT=${Number(process.env.PORT || 3000)}
+${['NEXUSPANEL_DATA_DIR', 'NEXUSPANEL_DATA_ROOT', 'NEXUSPANEL_BIND_HOST'].filter((key) => process.env[key]).map((key) => `Environment=${unitValue(`${key}=${process.env[key]}`)}\n`).join('')}
+Environment=${unitValue(`NEXUSPANEL_EDITION=${edition}`)}
+Environment=PORT=${configuredPanelPort()}
 Environment=NEXUSPANEL_BACKUP_ROOT=/var/lib/nexuspanel/backups
 Environment=NEXUSPANEL_X_ACCEL_ROOT=
 Environment=NEXUSPANEL_X_ACCEL_PREFIX=
@@ -128,7 +156,7 @@ User=root
 Group=${group}
 RuntimeDirectory=nexuspanel
 RuntimeDirectoryMode=0750
-ExecStart=/var/lib/nexuspanel/nexus-host-agent
+ExecStart=${unitValue(require('./host_agent').binaryPath, { command: true })}
 Restart=on-failure
 RestartSec=1
 NoNewPrivileges=yes
@@ -160,9 +188,9 @@ Before=${serviceName}.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=${repoRoot}
-ExecStart=${nodePath} ${path.join(repoRoot, 'backend', 'asf_native.js')}
-RemainAfterExit=yes
+WorkingDirectory=${unitWorkingDirectory()}
+ExecStart=${unitValue(nodePath, { command: true })} ${unitValue(path.join(repoRoot, 'backend', 'asf_native.js'), { command: true })}
+${process.env.NEXUSPANEL_DATA_ROOT ? `Environment=${unitValue(`NEXUSPANEL_DATA_ROOT=${process.env.NEXUSPANEL_DATA_ROOT}`)}\n` : ''}RemainAfterExit=yes
 NoNewPrivileges=no
 
 [Install]
@@ -197,7 +225,11 @@ function install({ start = true } = {}) {
   runSystemctl(['daemon-reload']);
   runSystemctl(['enable', hostAgentServiceName, asfServiceName, serviceName]);
   if (start) {
-    runSystemctl(['restart', asfServiceName]);
+    try {
+      runSystemctl(['restart', asfServiceName]);
+    } catch (error) {
+      console.warn(`ASF preflight failed. Game-server execution is disabled until ASF passes. ${error.message}`);
+    }
     runSystemctl(['restart', hostAgentServiceName]);
     runSystemctl(['restart', serviceName]);
   }
@@ -208,7 +240,9 @@ function installCliCommand() {
   const cliPath = path.join(repoRoot, 'backend', 'cli.js');
   const target = '/usr/local/bin/nexuspanel';
   if (!fs.existsSync(cliPath)) return;
-  fs.writeFileSync(target, `#!/usr/bin/env sh\nexec "${nodePath}" "${cliPath}" "$@"\n`, { mode: 0o755 });
+  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  fs.writeFileSync(target, `#!/usr/bin/env sh\nNEXUSPANEL_SERVICE_NAME=${quote(serviceName)} exec ${quote(nodePath)} ${quote(cliPath)} "$@"\n`, { mode: 0o755 });
+  fs.chmodSync(target, 0o755);
 }
 
 function uninstall() {
@@ -335,6 +369,8 @@ module.exports = {
   restartService,
   logsService,
   changePort,
+  configuredPanelPort,
+  configuredServiceUser,
   serviceContent,
   hostAgentServiceContent,
   asfServiceContent,

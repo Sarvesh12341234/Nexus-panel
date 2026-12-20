@@ -13,7 +13,7 @@ function run(command, args, options = {}) {
 }
 
 function numericMode(file) {
-  try { return (fs.statSync(file).mode & 0o7777).toString(8); } catch { return null; }
+  try { return (fs.lstatSync(file).mode & 0o7777).toString(8); } catch { return null; }
 }
 
 function safePath(root, relative = '.') {
@@ -41,7 +41,9 @@ function audit(root, { limit = 4000 } = {}) {
       continue;
     }
     for (const entry of entries) {
+      if (result.files + result.dirs >= limit) break;
       const full = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) continue;
       try {
         if (entry.isDirectory()) { result.dirs += 1; stack.push(full); }
         else result.files += 1;
@@ -59,7 +61,9 @@ function audit(root, { limit = 4000 } = {}) {
 
 function repair(root, { owner = null, group = null, dryRun = false } = {}) {
   const resolved = path.resolve(root);
-  if (!fs.existsSync(resolved)) throw new Error(`Server root does not exist: ${resolved}`);
+  if (!fs.lstatSync(resolved, { throwIfNoEntry: false })?.isDirectory() || fs.realpathSync(resolved) !== resolved) {
+    throw new Error(`Permission repair requires a real directory: ${resolved}`);
+  }
   const auditBefore = audit(resolved);
   const actions = [];
   const add = (action, args) => {
@@ -70,18 +74,46 @@ function repair(root, { owner = null, group = null, dryRun = false } = {}) {
     }
   };
 
+  if (process.platform === 'win32') {
+    // Windows chmod manages the read-only attribute. NTFS ACL ownership is
+    // left to the account that owns the installation.
+    const stack = [resolved];
+    while (stack.length) {
+      const file = stack.pop();
+      try {
+        const stat = fs.lstatSync(file);
+        if (stat.isSymbolicLink()) continue;
+        if (stat.isDirectory()) {
+          for (const name of fs.readdirSync(file)) stack.push(path.join(file, name));
+        }
+        if ((stat.isDirectory() || (stat.isFile() && stat.nlink === 1)) && !(stat.mode & 0o200)) {
+          const action = { action: 'chmod', args: [file, 'u+w'] };
+          actions.push(action);
+          if (!dryRun) fs.chmodSync(file, stat.mode | 0o200);
+        }
+      } catch (error) {
+        actions.push({ action: 'repair', args: [file], error: error.code || error.message });
+      }
+    }
+    const auditAfter = dryRun ? auditBefore : audit(resolved);
+    return { ok: !actions.some((action) => action.error) && auditAfter.inaccessible.length === 0 && auditAfter.writableRoot, auditBefore, auditAfter, actions };
+  }
+
   // Never make files world-writable recursively. Directories need traversal; regular files do not need to be executable.
   add('find', [resolved, '-type', 'd', '-exec', 'chmod', 'u+rwx,g+rx,o-rwx', '{}', '+']);
-  add('find', [resolved, '-type', 'f', '-exec', 'chmod', 'u+rw,g+r,o-rwx', '{}', '+']);
+  add('find', [resolved, '-type', 'f', '-links', '1', '-exec', 'chmod', 'u+rw,g+r,o-rwx', '{}', '+']);
   // Restore executable bit only for known launcher binaries/scripts.
-  for (const rel of ['start.sh', 'run.sh', 'bedrock_server', 'server.jar']) {
+  for (const rel of ['start.sh', 'run.sh', 'bedrock_server']) {
     const file = safePath(resolved, rel);
-    if (fs.existsSync(file)) add('chmod', ['u+x,g+x,o-rwx', file]);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.nlink === 1) add('chmod', ['u+x,g+x,o-rwx', file]);
   }
-  if (owner && group) add('chown', ['-R', `${owner}:${group}`, resolved]);
-  else if (owner) add('chown', ['-R', owner, resolved]);
+  if (owner) {
+    const ownership = group ? `${owner}:${group}` : owner;
+    add('find', [resolved, '(', '-type', 'd', '-o', '(', '-type', 'f', '-links', '1', ')', ')', '-exec', 'chown', '--no-dereference', ownership, '{}', '+']);
+  }
   const auditAfter = dryRun ? auditBefore : audit(resolved);
-  return { ok: auditAfter.inaccessible.length === 0 && auditAfter.writableRoot, auditBefore, auditAfter, actions };
+  return { ok: !actions.some((action) => action.error) && auditAfter.inaccessible.length === 0 && auditAfter.writableRoot, auditBefore, auditAfter, actions };
 }
 
 module.exports = { audit, repair, safePath, numericMode };

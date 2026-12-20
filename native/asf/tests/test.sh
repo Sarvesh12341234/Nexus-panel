@@ -19,7 +19,8 @@ echo "[ASF] building runtime..."
 cc "${COMMON_FLAGS[@]}" "$SOURCE_DIR/asf_runtime.c" -o "$TEST_DIR/asf-runtime"
 
 echo "[ASF] probe..."
-"$TEST_DIR/asf-runtime" --probe
+probe="$("$TEST_DIR/asf-runtime" --probe)"
+echo "$probe"
 
 mkdir -p "$TEST_DIR/root"
 echo "inside" > "$TEST_DIR/root/inside.txt"
@@ -69,6 +70,22 @@ set -e
 if [[ "$code" -ne 127 ]]; then
   echo "FAIL: expected exit 127 for missing payload, got $code" >&2
   exit 1
+fi
+
+echo "[ASF] test 8: a workload cannot launch without verified TCP and UDP port isolation"
+abi="$(sed -n 's/.*landlock-abi=\([0-9][0-9]*\).*/\1/p' <<< "$probe")"
+if [ "$abi" -lt 10 ]; then
+  set +e
+  "$TEST_DIR/asf-runtime" --root "$TEST_DIR/root" --port 65535 --require-port-isolation -- /bin/true > "$TEST_DIR/port-check.txt" 2>&1
+  code=$?
+  set -e
+  [ "$code" -eq 77 ] && grep -q 'port isolation could not be verified' "$TEST_DIR/port-check.txt" || {
+    cat "$TEST_DIR/port-check.txt" >&2
+    echo "FAIL: expected a closed launch boundary for an unconfined port policy (exit 77), got $code" >&2
+    exit 1
+  }
+else
+  "$TEST_DIR/asf-runtime" --root "$TEST_DIR/root" --port 65535 --require-port-isolation -- /bin/true
 fi
 
 echo "[ASF] all functional tests passed."

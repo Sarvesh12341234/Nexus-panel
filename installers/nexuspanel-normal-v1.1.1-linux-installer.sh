@@ -19,7 +19,13 @@ MAX_RETRIES="${NEXUSPANEL_MAX_RETRIES:-3}"
 LOG_DIR="/var/log/nexuspanel-installer"
 LOG_FILE="${LOG_DIR}/install-$(date +%Y%m%d-%H%M%S).log"
 NODE_PATH=""
-SETUP_TOKEN=""
+
+if [ "${1:-}" = '--help' ] || [ "${1:-}" = '-h' ]; then
+    echo "Usage: sudo bash $0"
+    echo 'Overrides: NEXUSPANEL_INSTALL_DIR, NEXUSPANEL_REF, NEXUSPANEL_EDITION, NEXUSPANEL_INSTALL_AI, NEXUSPANEL_SKIP_TUNNELS, PORT'
+    echo 'Use NEXUSPANEL_REF=local with NEXUSPANEL_INSTALL_DIR pointing to an existing source checkout.'
+    exit 0
+fi
 
 # Authenticate before opening privileged log files. sudo owns the password prompt;
 # the installer never reads, stores, or forwards the password itself.
@@ -35,7 +41,7 @@ if [ "$(id -u)" -ne 0 ]; then
     exec sudo -E bash "$0" "$@"
 fi
 
-mkdir -p "$LOG_DIR" 2>/dev/null || true
+(umask 077; mkdir -p "$LOG_DIR" && : >> "$LOG_FILE") || exit 1
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 info() { printf '\n[INFO] %s\n' "$*"; }
@@ -97,9 +103,9 @@ repair_install_permissions() {
     # Directories need traversal; regular files need read/write. Executable bits
     # are restored only for known launchers and native binaries.
     # Server trees contain isolated identities and ACLs; never rewrite them.
-    find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -type d -exec chmod u+rwx,g+rx,o-rwx {} +
-    find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -type f -exec chmod u+rw,g+r,o-rwx {} +
-    find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -type f \( -name '*.sh' -o -name '*.bin' \) -exec chmod u+rwx,g+rx,o-rwx {} +
+    find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -type d -exec chmod u+rwx,g+rx,o-rwx {} + || die 'Could not repair directory permissions.'
+    find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -type f -exec chmod u+rw,g+r,o-rwx {} + || die 'Could not repair file permissions.'
+    find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -type f \( -name '*.sh' -o -name '*.bin' \) -exec chmod u+rwx,g+rx,o-rwx {} + || die 'Could not repair launcher permissions.'
     for file in "$INSTALL_DIR/backend/cli.js" "$INSTALL_DIR/backend/index.js" "$INSTALL_DIR/backend/launcher.js" "$INSTALL_DIR/backend/service.js" "$INSTALL_DIR/backend/host_agent.js" "$INSTALL_DIR/backend/asf_native.js"; do
         [ -f "$file" ] && chmod 750 "$file" || true
     done
@@ -107,17 +113,17 @@ repair_install_permissions() {
     chmod 755 /usr/local/bin/nexuspanel 2>/dev/null || true
     if [ "$SERVICE_USER" != "root" ]; then
         local group="$(id -gn "$SERVICE_USER")"
-        find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -exec chgrp "$group" {} +
-        chown "$SERVICE_USER:$group" "$INSTALL_DIR/servers"
-        chown -R "$SERVICE_USER:$group" "$INSTALL_DIR/data" "$INSTALL_DIR/software" "$INSTALL_DIR/backups" "$INSTALL_DIR/backupfolder" "$INSTALL_DIR/update/backups" /var/lib/nexuspanel
+        find "$INSTALL_DIR" -path "$INSTALL_DIR/servers" -prune -o -exec chgrp -h "$group" {} + || die 'Could not repair group ownership.'
+        chown "$SERVICE_USER:$group" "$INSTALL_DIR/servers" || die 'Could not repair server storage ownership.'
+        chown -R "$SERVICE_USER:$group" "$INSTALL_DIR/data" "$INSTALL_DIR/software" "$INSTALL_DIR/backups" "$INSTALL_DIR/backupfolder" "$INSTALL_DIR/update/backups" /var/lib/nexuspanel || die 'Could not repair panel storage ownership.'
     fi
     # Verify the service identity can traverse and write its mutable roots.
     if [ "$SERVICE_USER" != "root" ]; then
         if ! runuser -u "$SERVICE_USER" -- test -r "$INSTALL_DIR" -a -x "$INSTALL_DIR"; then
-            warn "Service user cannot traverse the installation root after repair."
+            die "Service user cannot traverse the installation root after repair."
         fi
         if ! runuser -u "$SERVICE_USER" -- test -w "$INSTALL_DIR/data"; then
-            warn "Service user cannot write data after permission repair."
+            die "Service user cannot write data after permission repair."
         fi
     fi
 }
@@ -188,6 +194,8 @@ ensure_node() {
     if command_exists node && node_supported; then
         NODE_PATH="$(command -v node)"
         info "Node.js $("$NODE_PATH" --version) detected."
+        command_exists npm || die 'npm is missing. Install npm 10 or later.'
+        [ "$(npm --version | cut -d. -f1)" -ge 10 ] || die 'npm 10 or later is required.'
         return 0
     fi
     local pm="$(detect_pm)"
@@ -213,6 +221,8 @@ ensure_node() {
         die "Node.js >=22.5.0 and <25.0.0 is required. Detected: $(node --version)"
     fi
     NODE_PATH="$(command -v node)"
+    command_exists npm || die 'npm is missing. Install npm 10 or later.'
+    [ "$(npm --version | cut -d. -f1)" -ge 10 ] || die 'npm 10 or later is required.'
     info "Node.js installed successfully."
     info "Path: $NODE_PATH"
     info "Version: $("$NODE_PATH" --version)"
@@ -243,45 +253,24 @@ get_default_branch() {
     return 1
 }
 
-git_repair_repository() {
-    info "Attempting Git repository recovery..."
-    cd "$INSTALL_DIR" || return 1
-    if [ ! -d ".git" ]; then
-        warn ".git directory is missing."
-        return 1
-    fi
-    git remote set-url origin "$REPO_URL" 2>/dev/null || true
-    if ! git fsck --no-progress >/dev/null 2>&1; then
-        warn "Git integrity check reported problems."
-        rm -f .git/index.lock 2>/dev/null || true
-        git reset --hard HEAD 2>/dev/null || true
-    fi
-    rm -f .git/index.lock 2>/dev/null || true
-    retry git fetch origin --tags --prune '+refs/heads/*:refs/remotes/origin/*'
-}
-
 clone_or_update() {
     info "[2/9] Preparing NexusPanel source..."
+    if [ "$REF" = local ]; then
+        cd "$INSTALL_DIR" || die "Cannot enter $INSTALL_DIR."
+        [ -f package.json ] && [ -f package-lock.json ] && [ -f backend/index.js ] \
+            || die 'Local source requires a complete NexusPanel checkout.'
+        NODE_PATH="$(command -v node)"
+        VERSION="$("$NODE_PATH" -p "require('./package.json').version")" || die 'Could not read the local panel version.'
+        info "Installing the local source checkout ($VERSION)."
+        return 0
+    fi
     mkdir -p "$(dirname "$INSTALL_DIR")"
     if [ -d "$INSTALL_DIR/.git" ]; then
         info "Existing Git repository detected."
         cd "$INSTALL_DIR" || die "Cannot enter $INSTALL_DIR."
         git remote set-url origin "$REPO_URL" 2>/dev/null || true
-        if ! retry git fetch origin --tags --prune '+refs/heads/*:refs/remotes/origin/*'; then
-            warn "Normal Git fetch failed."
-            if ! git_repair_repository; then
-                warn "Git repository could not be repaired."
-                local backup="${INSTALL_DIR}.broken-$(date +%Y%m%d-%H%M%S)"
-                info "Moving broken installation to: $backup"
-                mv "$INSTALL_DIR" "$backup" || die "Could not preserve broken installation."
-                mkdir -p "$INSTALL_DIR"
-                info "Trying fresh clone..."
-                retry git clone "$REPO_URL" "$INSTALL_DIR" || die "Fresh Git clone failed."
-                cd "$INSTALL_DIR" || die "Could not enter installation directory."
-                NODE_PATH="$(command -v node)"
-                return 0
-            fi
-        fi
+        retry git fetch origin --tags --prune '+refs/heads/*:refs/remotes/origin/*' \
+            || die "Git fetch failed. The current installation is still at $INSTALL_DIR."
         local target_ref=""
         if [ "$REF" != "auto" ]; then
             if git show-ref --verify --quiet "refs/remotes/origin/$REF"; then
@@ -291,6 +280,7 @@ clone_or_update() {
             elif git rev-parse --verify "$REF^{commit}" >/dev/null 2>&1; then
                 target_ref="$REF"
             fi
+            [ -n "$target_ref" ] || die "Requested Git reference '$REF' was not found."
         fi
         if [ -z "$target_ref" ]; then
             local default_branch="$(get_default_branch || true)"
@@ -317,35 +307,14 @@ clone_or_update() {
         fi
         info "Using Git reference: $target_ref"
         if ! git diff --quiet || ! git diff --cached --quiet; then
-            warn "Local source changes detected."
-            local source_backup="${INSTALL_DIR}.local-backup-$(date +%Y%m%d-%H%M%S)"
-            mkdir -p "$source_backup"
-            info "Preserving local data..."
-            for folder in data servers software backups backupfolder; do
-                if [ -d "$INSTALL_DIR/$folder" ]; then
-                    cp -a "$INSTALL_DIR/$folder" "$source_backup/" 2>/dev/null || true
-                fi
-            done
-            info "Local backup: $source_backup"
-            git reset --hard HEAD || true
-            git clean -fd || true
+            die "Local source changes detected. Commit or stash them before rerunning the installer."
         fi
-        if ! git reset --hard "$target_ref"; then
-            warn "Git reset failed."
-            if ! git_repair_repository; then
-                die "Git repository could not be recovered."
-            fi
-            git reset --hard "$target_ref" || die "Git reset still failed."
-        fi
-        git clean -fd -e data/ -e servers/ -e software/ -e backups/ -e backupfolder/ || true
+        git checkout --detach "$target_ref" || die "Could not switch to the requested reference."
         NODE_PATH="$(command -v node)"
         return 0
     fi
     if [ -d "$INSTALL_DIR" ] && [ "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null | wc -l)" -gt 0 ]; then
-        warn "$INSTALL_DIR exists but is not a Git repository."
-        local old_backup="${INSTALL_DIR}.backup-$(date +%Y%m%d-%H%M%S)"
-        info "Preserving existing installation: $old_backup"
-        mv "$INSTALL_DIR" "$old_backup" || die "Could not move existing installation."
+        die "$INSTALL_DIR already contains files. Use the updater for an existing archive installation or select an empty directory."
     fi
     local branch=""
     if [ "$REF" = "auto" ]; then
@@ -355,11 +324,7 @@ clone_or_update() {
     fi
     if [ -n "$branch" ]; then
         info "Cloning branch: $branch"
-        if ! retry git clone --branch "$branch" --single-branch "$REPO_URL" "$INSTALL_DIR"; then
-            warn "Branch clone failed."
-            warn "Trying normal repository clone..."
-            retry git clone "$REPO_URL" "$INSTALL_DIR" || die "Could not clone NexusPanel."
-        fi
+        retry git clone --branch "$branch" --single-branch "$REPO_URL" "$INSTALL_DIR" || die "Could not clone Git reference '$branch'."
     else
         info "Could not detect default branch."
         retry git clone "$REPO_URL" "$INSTALL_DIR" || die "Could not clone NexusPanel."
@@ -419,42 +384,7 @@ npm_install_with_recovery() {
     info "[3/9] Installing Node.js dependencies..."
     cd "$INSTALL_DIR" || die "Cannot enter $INSTALL_DIR."
     configure_npm
-    if retry npm install --omit=optional --no-audit --no-fund; then
-        info "npm dependencies installed."
-        return 0
-    fi
-    warn "npm install failed."
-    info "Verifying npm cache..."
-    npm cache verify 2>/dev/null || true
-    if retry npm install --no-audit --no-fund; then
-        info "npm recovery succeeded."
-        return 0
-    fi
-    warn "Cleaning npm cache..."
-    npm cache clean --force 2>/dev/null || true
-    if retry npm install --no-audit --no-fund; then
-        info "npm recovered after cache cleanup."
-        return 0
-    fi
-    if [ -f package-lock.json ]; then
-        warn "Trying npm ci..."
-        if retry npm ci --omit=optional --no-audit --no-fund; then
-            info "npm ci recovery succeeded."
-            return 0
-        fi
-    fi
-    warn "All npm recovery attempts failed."
-    echo
-    echo "Node:"
-    node --version || true
-    echo
-    echo "npm:"
-    npm --version || true
-    echo
-    echo "package.json:"
-    if [ -f package.json ]; then cat package.json; fi
-    echo
-    die "Node.js dependencies could not be installed."
+    retry npm ci --omit=dev --ignore-scripts --no-audit --no-fund || die "Node.js dependencies could not be installed from package-lock.json."
 }
 
 build_components() {
@@ -538,25 +468,14 @@ install_advanced_ai() {
 prepare_paths() {
     info "[6/9] Preparing directories..."
     cd "$INSTALL_DIR" || die "Cannot enter installation directory."
-    mkdir -p data servers software backups backupfolder update/backups data/huggingface /var/lib/nexuspanel /var/lib/nexuspanel/backups /var/lib/nexuspanel/logs /var/lib/nexuspanel/asf
-    printf '%s\n' "$EDITION" > "$INSTALL_DIR/data/edition"
-    if [ ! -s "$INSTALL_DIR/data/setup_token" ] || ! grep -Eq '^[A-Za-z0-9_-]{43}$' "$INSTALL_DIR/data/setup_token" 2>/dev/null; then
-        SETUP_TOKEN="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-        printf '%s\n' "$SETUP_TOKEN" > "$INSTALL_DIR/data/setup_token"
-        chmod 600 "$INSTALL_DIR/data/setup_token"
-    else
-        SETUP_TOKEN="$(tr -d '\r\n' < "$INSTALL_DIR/data/setup_token")"
-    fi
+    mkdir -p data servers software backups backupfolder update/backups data/huggingface /var/lib/nexuspanel /var/lib/nexuspanel/backups /var/lib/nexuspanel/logs /var/lib/nexuspanel/asf || die 'Could not create panel storage.'
+    printf '%s\n' "$EDITION" > "$INSTALL_DIR/data/edition" || die 'Could not write the edition configuration.'
     if [ -f "$INSTALL_DIR/update/update.sh" ]; then
         chmod 755 "$INSTALL_DIR/update/update.sh" || true
     fi
     chmod 750 data servers software backups backupfolder update/backups /var/lib/nexuspanel /var/lib/nexuspanel/backups /var/lib/nexuspanel/logs /var/lib/nexuspanel/asf 2>/dev/null || true
-    if [ "$SERVICE_USER" != "root" ]; then
-        local group="$(id -gn "$SERVICE_USER")"
-        chown "$SERVICE_USER:$group" "$INSTALL_DIR/servers"
-        chown -R "$SERVICE_USER:$group" "$INSTALL_DIR/data" "$INSTALL_DIR/software" "$INSTALL_DIR/backups" "$INSTALL_DIR/backupfolder" "$INSTALL_DIR/update/backups" /var/lib/nexuspanel
-    fi
     repair_install_permissions
+    chmod 700 data || die 'Could not secure the panel data directory.'
 }
 
 install_cli() {
@@ -565,12 +484,10 @@ install_cli() {
         warn "backend/cli.js is missing. CLI installation skipped."
         return 0
     fi
-    cat > /usr/local/bin/nexuspanel <<EOF
-#!/usr/bin/env sh
-NODE="$NODE_PATH"
-INSTALL="$INSTALL_DIR"
-exec "\$NODE" "\$INSTALL/backend/cli.js" "\$@"
-EOF
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'NEXUSPANEL_SERVICE_NAME=%q exec %q %q "$@"\n' "$SERVICE_NAME" "$NODE_PATH" "$INSTALL_DIR/backend/cli.js"
+    } > /usr/local/bin/nexuspanel || die 'Could not write the NexusPanel command.'
     chmod 755 /usr/local/bin/nexuspanel
     info "CLI installed successfully."
     if ! command_exists nexuspanel; then
@@ -582,14 +499,6 @@ EOF
 setup_owner() {
     info "[9/10] First-run account setup..."
     cd "$INSTALL_DIR" || die "Cannot enter installation directory."
-    if [ ! -f "$INSTALL_DIR/data/setup_token" ]; then
-        warn "First-run setup token is missing; generating one now..."
-        SETUP_TOKEN="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-        printf '%s\n' "$SETUP_TOKEN" > "$INSTALL_DIR/data/setup_token"
-        chmod 600 "$INSTALL_DIR/data/setup_token"
-    else
-        SETUP_TOKEN="$(tr -d '\r\n' < "$INSTALL_DIR/data/setup_token")"
-    fi
 
     # Credentials supplied through the environment are the only non-web
     # setup path. Never block a remote installer waiting for stdin.
@@ -603,7 +512,7 @@ setup_owner() {
     fi
 
     info "Web account setup is ready. The installer will not block on interactive input."
-    info "Open the one-time setup URL printed at the end of installation."
+    info "Run sudo nexuspanel setup-url to obtain the one-time setup link."
 }
 
 systemd_available() {
@@ -635,8 +544,7 @@ install_service() {
         attempt=$((attempt + 1))
     done
     if [ "$installed" -ne 1 ]; then
-        warn "Could not install systemd service automatically."
-        return 0
+        die "Could not install the systemd service."
     fi
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable "$SERVICE_NAME" 2>/dev/null || true
@@ -661,7 +569,7 @@ install_service() {
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         info "Service recovered successfully."
     else
-        warn "Service is still stopped. The installation itself remains intact."
+        die "NexusPanel service is still stopped."
     fi
 }
 
@@ -757,13 +665,10 @@ show_info() {
     echo " Installation completed"
     echo "=================================================="
     echo
-    echo "Panel: http://${public_ip}:3000"
-    if [ -z "$SETUP_TOKEN" ] && [ -f "$INSTALL_DIR/data/setup_token" ]; then SETUP_TOKEN="$(tr -d '\r\n' < "$INSTALL_DIR/data/setup_token")"; fi
-    if [ -n "$SETUP_TOKEN" ]; then
-        echo "First-run setup: http://${public_ip}:3000/setup.html?token=${SETUP_TOKEN}"
-    else
-        echo "First-run setup: already completed (or use sudo nexuspanel setup-owner)."
-    fi
+    local panel_port
+    panel_port="$(cd "$INSTALL_DIR" && NEXUSPANEL_SERVICE_NAME="$SERVICE_NAME" "$NODE_PATH" -p 'require("./backend/service").configuredPanelPort()')" || panel_port="${PORT:-3000}"
+    echo "Panel: http://${public_ip}:${panel_port}"
+    echo "First-run setup link: sudo nexuspanel setup-url --if-needed (replace YOUR_VPS_IP with your panel address)"
     echo
     echo "Service: $SERVICE_NAME"
     echo "Install directory: $INSTALL_DIR"
@@ -815,9 +720,10 @@ main() {
     install_system_packages
     ensure_node
     install_tunnel_tools
+    export GIT_LFS_SKIP_SMUDGE=1
     clone_or_update
-    if command_exists git-lfs; then
-        (cd "$INSTALL_DIR" && git lfs pull) || warn "Git LFS model download failed; the panel will use deterministic repair until it is fixed."
+    if [ "$INSTALL_AI" != 'no' ] && [ -d "$INSTALL_DIR/.git" ] && command_exists git-lfs; then
+        (cd "$INSTALL_DIR" && git lfs pull --include='models/nexuspanel-needle2-repair.cact') || warn "Git LFS model download failed; the panel will use deterministic repair until it is fixed."
     fi
     npm_install_with_recovery
     build_components

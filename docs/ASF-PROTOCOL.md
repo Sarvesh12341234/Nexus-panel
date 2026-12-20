@@ -10,11 +10,11 @@ that made Docker attractive — without a daemon, without images, without overla
 
 | Goal | How ASF achieves it |
 |---|---|
-| Surpass Docker security | Landlock ABI ≥ 4 net-port rules + seccomp + namespaces + cgroup v2 + per-server UID — all enforced by the kernel, not a daemon |
-| Surpass Docker speed | Zero image pulls, zero overlayfs, zero daemon round-trips. Launch = `fork/exec` with kernel rules already applied. Cold start < 50 ms |
-| Surpass Docker resource usage | No dockerd (~80 MB RSS), no containerd, no overlayfs metadata. ASF runtime is a ~40 KB static-PIE binary that execs away |
-| All MC versions work | Direct jar execution — the host Java runs the jar directly. No image-per-version matrix |
-| Download system works | Direct filesystem access to `software/` cache — no volume mounts, no image layers |
+| Kernel isolation | Landlock ABI ≥ 3 filesystem rules, verified TCP and UDP bind rules, seccomp, systemd namespaces, cgroup v2 and per-server identities |
+| Launch overhead | Direct process execution with cached host preflight and per-server permission verification |
+| Memory overhead | The native launcher replaces itself with the game process using `exec` |
+| Java compatibility | Select a compatible host or bundled Java runtime for the requested game version |
+| File storage | Direct access to each server's assigned storage |
 
 ## Protocol layers (applied in order, all fail-closed)
 
@@ -23,13 +23,13 @@ that made Docker attractive — without a daemon, without images, without overla
 │ L0  Preflight      kernel probe: landlock abi, cgroup v2,   │
 │                    systemd version, seccomp actions         │
 │ L1  Identity       per-server locked system user            │
-│                    (nexusmark-s<id>, nologin, ACL-scoped)   │
+│                    (asf-s<id>, nologin, ACL-scoped)        │
 │ L2  Namespaces     unshare: mount, pid, ipc, uts, cgroup    │
 │                    (user-ns optional, net-ns optional)      │
 │ L3  Landlock       filesystem: write/execute scoped to      │
 │                    server root + runtime paths only         │
-│                    network (ABI 4+): bind tcp/udp ONLY on   │
-│                    the server's assigned game port          │
+│                    network: assigned TCP/UDP ports verified │
+│                    using Landlock and systemd cgroup BPF    │
 │ L4  Seccomp BPF    deny @mount @swap @reboot @raw-io        │
 │                    @privileged; no_new_privs; SCMP_ACT_ERRNO│
 │ L5  Cgroup v2      MemoryMax, MemoryHigh, MemorySwapMax,    │
@@ -48,16 +48,16 @@ that made Docker attractive — without a daemon, without images, without overla
 | 1 | payload exited non-zero | passthrough |
 | 126 | payload not executable | surface to user |
 | 127 | payload not found | surface to user |
-| 200 | ASF setup failed (landlock/seccomp/identity) | log `asf.detail`, retry compatibility tier once |
-| 201 | namespace setup failed | retry without net-ns |
-| 202 | cgroup attach failed | retry without cgroup |
+| 64 | Invalid launcher arguments | Report configuration error |
+| 66 | Invalid or inaccessible server root | Report storage error |
+| 77 | ASF isolation setup or port-policy verification failed | Block execution and report the failure |
 
 ## CLI surface
 
 ```
 asf_runtime --root <dir> --port <n> [--uid <u> --gid <g>] [--tier maximum|compatible|core]
-            [--no-netns] [--no-cgroup] -- <payload> [args...]
-asf_runtime --probe          # prints asf-abi=<n> landlock-abi=<n> seccomp=ok cgroup-v2=ok|no
+            [--tcp-port <n>] [--udp-port <n>] --require-port-isolation -- <payload> [args...]
+asf_runtime --probe          # prints native Landlock ABI and feature flags
 ```
 
 ## JS orchestration surface (`backend/asf.js`)
@@ -67,7 +67,7 @@ Same interface NexusMark exposed, so `runtime.js` and `index.js` keep their shap
 - `profileForServer(server, nexu)` → ASF profile (engine: `asf`)
 - `wrapCommand(command, args, profile, options)` → `{ command, args, unit, engine, policyTier, identity }`
 - `spawnOptions(baseOptions, profile)` → scrubbed env + ASF env vars
-- `writeProfile(server, root, nexu)` → persists `data/asf/<id>/profile.json`
+- `writeProfile(server, root, nexu)` → persists `asf/<id>/profile.json` in external panel data storage
 - `kernelStatus({ refresh })` → tiered preflight (maximum / compatible / core)
 - `nativeStatus()` → builds/probes `asf_runtime` binary
 
@@ -83,14 +83,13 @@ Same interface NexusMark exposed, so `runtime.js` and `index.js` keep their shap
 | `data/nexus-mark/` | `data/asf/` |
 | `NEXUS_MARK_*` env | `ASF_*` env |
 
-## Why this beats Docker for NexusPanel's use case
+## Network policy and compatibility
 
-1. **No image matrix.** Docker needs `eclipse-temurin:17`, `:21`, `:8`… per MC version.
-   ASF runs the host's (or bundled) Java directly — every MC version, day one.
-2. **No daemon.** Docker's attack surface is a root daemon with a socket. ASF's
-   attack surface is kernel-enforced rules on a single process tree.
-3. **Faster cold start.** `docker run` = daemon IPC + overlayfs mount + netns setup
-   (~0.5–2 s). ASF = preflight-cached rules + exec (< 50 ms).
-4. **Less memory.** dockerd + containerd idle ≈ 100–150 MB. ASF ≈ 0 (binary execs away).
-5. **Same kernel primitives.** Docker's isolation IS namespaces + cgroups + seccomp.
-   ASF uses the same primitives directly, plus Landlock (which Docker does not use).
+ASF uses the host network namespace. Landlock adds native TCP bind restrictions
+starting at ABI 4 and UDP bind restrictions at ABI 10. On earlier kernels,
+systemd's cgroup BPF socket-bind policy provides the missing restrictions.
+All policy tiers retain assigned-port enforcement and CPU/memory limits.
+The native launcher checks allowed and unassigned ports for both protocols before
+executing the workload. Kernel-selected ephemeral ports remain available for
+outbound connections. A host lacking the required enforcement fails the launch
+preflight. `sudo npm run audit:asf` requires a host where that full policy can run.

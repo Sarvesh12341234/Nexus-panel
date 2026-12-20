@@ -43,8 +43,12 @@ if ! runuser -u "$IDENTITY" -- test -r "$OUTSIDE_DIR/secret"; then
 fi
 
 echo "[ASF] adversarial run as $IDENTITY (uid $UID_TARGET)..."
-"$TEST_DIR/asf-runtime" --root "$TEST_DIR/root" --port 65535 \
-  --uid "$UID_TARGET" --gid "$GID_TARGET" \
+runner=()
+if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null; then
+  runner=(systemd-run --quiet --pipe --wait --collect --property=SocketBindDeny=1-65535 --property=SocketBindAllow=65535)
+fi
+"${runner[@]}" "$TEST_DIR/asf-runtime" --root "$TEST_DIR/root" --port 65535 \
+  --require-port-isolation --uid "$UID_TARGET" --gid "$GID_TARGET" \
   -- "$TEST_DIR/root/asf-audit" "$OUTSIDE_DIR/secret"
 
 echo 'ASF adversarial native security audit passed.'

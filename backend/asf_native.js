@@ -21,6 +21,7 @@ function probeBinary(file) {
   }
   const detail = String(probe.stdout || '').trim();
   const abi = Number(detail.match(/landlock-abi=(\d+)/)?.[1] || 0);
+  if (abi < 3) return { available: false, reason: 'landlock-abi-3-required', detail, landlockAbi: abi };
   const testRoot = path.join(binaryDir, `self-test-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
   try {
     fs.mkdirSync(testRoot, { recursive: false, mode: 0o700 });
@@ -69,28 +70,31 @@ function compiler() {
   return '';
 }
 
-function nativeStatus({ build = true } = {}) {
+function nativeStatus({ build = true, force = false } = {}) {
   if (process.platform !== 'linux') return { available: false, reason: 'linux-only' };
   if (process.env.ASF_NATIVE_SANDBOX === '0') return { available: false, reason: 'disabled' };
   if (!fs.existsSync(sourcePath)) return { available: false, reason: 'source-missing' };
 
   const sourceMtime = fs.statSync(sourcePath).mtimeMs;
   const currentBinaryMtime = fs.existsSync(binaryPath) ? fs.statSync(binaryPath).mtimeMs : 0;
-  if (cached && cached.sourceMtime === sourceMtime) {
+  if (!force && cached && cached.sourceMtime === sourceMtime && cached.binaryMtime === currentBinaryMtime) {
     if (cached.available || !build) return cached;
     // A failed probe can become healthy when an operator rebuilds/replaces
     // the external runtime. Don't keep serving that stale failure forever.
-    if (cached.binaryMtime === currentBinaryMtime && Date.now() - Number(cached.checkedAt || 0) < 5000) return cached;
+    if (Date.now() - Number(cached.checkedAt || 0) < 5000) return cached;
   }
-  const existing = probeBinary(binaryPath);
-  if (existing?.available && fs.statSync(binaryPath).mtimeMs >= sourceMtime) {
-    cached = { ...existing, sourceMtime };
+  const existing = currentBinaryMtime ? probeBinary(binaryPath) : null;
+  if (!force && existing?.available && currentBinaryMtime >= sourceMtime) {
+    cached = { ...existing, sourceMtime, binaryMtime: currentBinaryMtime };
     return cached;
   }
   if (!build) return { available: false, reason: 'not-built', sourceMtime };
 
   const cc = compiler();
-  if (!cc) return { available: false, reason: 'compiler-missing', sourceMtime };
+  if (!cc) {
+    cached = { available: false, reason: 'compiler-missing', sourceMtime, binaryMtime: currentBinaryMtime, checkedAt: Date.now() };
+    return cached;
+  }
   fs.mkdirSync(binaryDir, { recursive: true, mode: 0o750 });
   const temporary = `${binaryPath}.${process.pid}.tmp`;
   const baseFlags = [
@@ -140,12 +144,15 @@ function nativeStatus({ build = true } = {}) {
       };
       return cached;
     }
-    return {
+    cached = {
       available: false,
       reason: 'build-failed',
       error: String(result.stderr || result.stdout || '').trim().slice(0, 1000),
       sourceMtime,
+      binaryMtime: currentBinaryMtime,
+      checkedAt: Date.now(),
     };
+    return cached;
   }
   fs.chmodSync(temporary, 0o750);
   const candidate = probeBinary(temporary);
@@ -173,8 +180,19 @@ function nativeStatus({ build = true } = {}) {
     return cached;
   }
   fs.renameSync(temporary, binaryPath);
-  cached = { ...candidate, binary: binaryPath, compiler: cc, buildVariant, sourceMtime };
+  cached = { ...candidate, binary: binaryPath, compiler: cc, buildVariant, sourceMtime, binaryMtime: fs.statSync(binaryPath).mtimeMs };
   return cached;
+}
+
+if (require.main === module) {
+  try {
+    const result = nativeStatus({ force: process.argv.includes('--force') });
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.available) process.exitCode = 1;
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }
 
 module.exports = { nativeStatus, binaryPath, sourcePath };

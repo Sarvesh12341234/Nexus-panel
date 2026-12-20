@@ -30,10 +30,12 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <netinet/in.h>
 
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -172,7 +174,7 @@ struct asf_ruleset_attr {
 
 struct asf_net_port_attr {
   uint64_t allowed_access;
-  int port;
+  uint64_t port;
 } __attribute__((packed));
 
 /* ------------------------------------------------------------------ */
@@ -254,16 +256,10 @@ static int apply_landlock(
   int tier
 ) {
   int abi = landlock_abi();
-  if (abi < 1) {
-    fprintf(stderr, "[ASF] Landlock is unavailable on this kernel: %s\n", strerror(errno));
+  if (abi < 3) {
+    fprintf(stderr, "[ASF] Landlock ABI 3 or later is required for filesystem truncation isolation (found %d).\n", abi);
     return -1;
   }
-  /*
-   * Landlock ABI 1 is sufficient for the path-based filesystem boundary.
-   * Newer ABIs add rights (TRUNCATE, network ports, scopes) that are enabled
-   * below only when the running kernel supports them. Do not reject older
-   * kernels solely because those optional controls are unavailable.
-   */
   uint64_t rights = supported_rights(abi);
   int net_supported = (abi >= 4) && port > 0;
   struct asf_ruleset_attr ruleset_attr = {
@@ -299,6 +295,7 @@ static int apply_landlock(
     "/usr/share/java", "/usr/lib/locale",
   };
   static const char *read_only_core[] = {
+    "/lib", "/lib64", "/usr/lib", "/bin/sh", "/bin/true", "/usr/bin/java",
     "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
     "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf",
     "/etc/passwd", "/etc/group", "/etc/localtime",
@@ -327,18 +324,23 @@ static int apply_landlock(
       unsigned int allowed_port = i == 0 ? port : tcp_ports[i - 1];
       struct asf_net_port_attr tcp_rule = {
         .allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP,
-        .port = (int)allowed_port,
+        .port = allowed_port,
       };
       if (landlock_add(ruleset, LANDLOCK_RULE_NET_PORT, &tcp_rule) < 0) {
         fprintf(stderr, "[ASF] cannot restrict TCP bind port %u: %s\n", allowed_port, strerror(errno));
         goto fail;
       }
     }
+    struct asf_net_port_attr tcp_ephemeral = { .allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP, .port = 0 };
+    if (landlock_add(ruleset, LANDLOCK_RULE_NET_PORT, &tcp_ephemeral) < 0) {
+      fprintf(stderr, "[ASF] cannot allow ephemeral TCP bind: %s\n", strerror(errno));
+      goto fail;
+    }
     if (abi >= 10) {
       /* Keep the primary port available for existing installations. */
       struct asf_net_port_attr primary_udp_rule = {
         .allowed_access = LANDLOCK_ACCESS_NET_BIND_UDP,
-        .port = (int)port,
+        .port = port,
       };
       if (landlock_add(ruleset, LANDLOCK_RULE_NET_PORT, &primary_udp_rule) < 0) {
         fprintf(stderr, "[ASF] cannot restrict UDP bind port %u: %s\n", port, strerror(errno));
@@ -347,7 +349,7 @@ static int apply_landlock(
       for (size_t i = 0; i < udp_port_count; i++) {
         struct asf_net_port_attr udp_rule = {
           .allowed_access = LANDLOCK_ACCESS_NET_BIND_UDP,
-          .port = (int)udp_ports[i],
+          .port = udp_ports[i],
         };
         if (landlock_add(ruleset, LANDLOCK_RULE_NET_PORT, &udp_rule) < 0) {
           fprintf(stderr, "[ASF] cannot restrict UDP bind port %u: %s\n", udp_ports[i], strerror(errno));
@@ -378,6 +380,49 @@ static int apply_landlock(
 fail:
   close(ruleset);
   return -1;
+}
+
+static int verify_bind_policy(int family, int type, unsigned int port, int should_allow) {
+  int fd = socket(family, type | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    if (family == AF_INET6 && (errno == EAFNOSUPPORT || errno == EPROTONOSUPPORT)) return 1;
+    return 0;
+  }
+  int rc;
+  if (family == AF_INET) {
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    rc = bind(fd, (struct sockaddr *)&address, sizeof(address));
+  } else {
+    struct sockaddr_in6 address = { .sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = in6addr_any };
+    rc = bind(fd, (struct sockaddr *)&address, sizeof(address));
+  }
+  int error = errno;
+  close(fd);
+  if (should_allow) return rc == 0 || error == EADDRINUSE;
+  return rc < 0 && (error == EACCES || error == EPERM);
+}
+
+static int verify_port_isolation(unsigned int primary, const unsigned int *tcp_ports, size_t tcp_count,
+    const unsigned int *udp_ports, size_t udp_count) {
+  unsigned int unassigned = 49152;
+  for (; unassigned <= 65535; unassigned++) {
+    int assigned = unassigned == primary;
+    for (size_t i = 0; i < tcp_count; i++) if (unassigned == tcp_ports[i]) assigned = 1;
+    for (size_t i = 0; i < udp_count; i++) if (unassigned == udp_ports[i]) assigned = 1;
+    if (!assigned) break;
+  }
+  if (!primary || unassigned > 65535) return 0;
+  const int families[] = { AF_INET, AF_INET6 };
+  const int types[] = { SOCK_STREAM, SOCK_DGRAM };
+  for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+    for (size_t j = 0; j < sizeof(types) / sizeof(types[0]); j++) {
+      if (!verify_bind_policy(families[i], types[j], primary, 1) || !verify_bind_policy(families[i], types[j], unassigned, 0)) {
+        fprintf(stderr, "[ASF] TCP/UDP assigned-port isolation could not be verified. Check systemd SocketBind and cgroup BPF support.\n");
+        return 0;
+      }
+    }
+  }
+  return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -687,7 +732,7 @@ static void usage(const char *program) {
   fprintf(stderr,
     "Usage: %s --root <absolute-server-root> [--port <1-65535>] [--uid <uid> --gid <gid>]\n"
     "          [--tcp-port <1-65535>]... [--udp-port <1-65535>]...\n"
-    "          [--tier maximum|compatible|core] -- <program> [arguments...]\n"
+    "          [--tier maximum|compatible|core] [--require-port-isolation] -- <program> [arguments...]\n"
     "       %s --probe\n",
     program, program);
 }
@@ -719,8 +764,13 @@ int main(int argc, char **argv) {
   gid_t target_gid = 0;
   int tier = 2; /* maximum */
   int command_index = 0;
+  int require_port_isolation = 0;
 
   for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--require-port-isolation") == 0) {
+      require_port_isolation = 1;
+      continue;
+    }
     if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
       root_arg = argv[++i];
       continue;
@@ -866,6 +916,7 @@ int main(int argc, char **argv) {
   int abi = apply_landlock(resolved_root, port, tcp_ports, tcp_port_count, udp_ports, udp_port_count, tier);
   if (abi < 0) return 77;
   if (apply_seccomp(target_uid != 0, tier) < 0) return 77;
+  if (require_port_isolation && !verify_port_isolation(port, tcp_ports, tcp_port_count, udp_ports, udp_port_count)) return 77;
   close_inherited_fds();
 
   fprintf(stderr, "[ASF] kernel sandbox active (tier=%s, Landlock ABI %d, seccomp, no_new_privs).\n",

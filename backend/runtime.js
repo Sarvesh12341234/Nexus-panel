@@ -1,4 +1,4 @@
-const { spawn, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseJavaStartupFlags } = require('./startup_flags');
@@ -18,12 +18,16 @@ const intentionalStops = new Set();
 const pendingLogWrites = new Map();
 const logWriteChains = new Map();
 const fileOperations = new Map();
+const exclusiveFileOperations = new Set();
 const startingServers = new Set();
 const stopEscalationTimers = new Map();
 const recoveredStopEscalationTimers = new Map();
 const restartWaiters = new Map();
 let exitHandler = null;
 let asfUnitSnapshot = { expiresAt: 0, units: new Map() };
+let asfUnitRefresh = null;
+const asfUnitListArgs = ['list-units', '--type=service', '--state=active', '--no-legend', '--plain', 'asf-*.service'];
+const asfUnitListOptions = { encoding: 'utf8', windowsHide: true, timeout: 5000 };
 const MAX_LOG_LINES = 600;
 const MAX_LOG_BYTES = 4 * 1024 * 1024;
 // Give Minecraft a short window to flush worlds and player data, then force
@@ -43,9 +47,15 @@ function persistedLogLines(serverId) {
     const bytes = Math.min(stats.size, 512 * 1024);
     const buffer = Buffer.alloc(bytes);
     const file = fs.openSync(filePath, 'r');
-    fs.readSync(file, buffer, 0, bytes, Math.max(0, stats.size - bytes));
-    fs.closeSync(file);
-    return buffer.toString('utf8').split(/\r?\n/).filter(Boolean).slice(-MAX_LOG_LINES);
+    try {
+      const offset = Math.max(0, stats.size - bytes);
+      const read = fs.readSync(file, buffer, 0, bytes, offset);
+      const lines = buffer.toString('utf8', 0, read).split(/\r?\n/);
+      if (offset) lines.shift();
+      return lines.filter(Boolean).slice(-MAX_LOG_LINES);
+    } finally {
+      fs.closeSync(file);
+    }
   } catch {
     return [];
   }
@@ -123,25 +133,37 @@ function detectRecoverableStartupFailure(serverId, line) {
   }
 }
 
-function runningAsfUnits() {
-  if (process.platform !== 'linux') return new Map();
-  if (asfUnitSnapshot.expiresAt > Date.now()) return asfUnitSnapshot.units;
-  const result = spawnSync('systemctl', [
-    'list-units', '--type=service', '--state=active', '--no-legend', '--plain', 'asf-*.service',
-  ], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+function rememberAsfUnits(output) {
   const units = new Map();
-  if (!result.error && result.status === 0) {
-    for (const line of String(result.stdout || '').split(/\r?\n/)) {
-      const columns = line.trim().split(/\s+/);
-      const unit = columns[0] || '';
-      const match = unit.match(/^asf-(\d+)-[^\s]+\.service$/);
-      if (!match || columns[2] !== 'active' || !['running', 'start', 'stop'].includes(columns[3])) continue;
-      const serverId = Number(match[1]);
-      if (!units.has(serverId)) units.set(serverId, unit);
-    }
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const [unit = '', , state, substate] = line.trim().split(/\s+/);
+    const match = unit.match(/^asf-(\d+)-[^\s]+\.service$/);
+    if (!match || state !== 'active' || !['running', 'start', 'stop'].includes(substate)) continue;
+    const serverId = Number(match[1]);
+    if (!units.has(serverId)) units.set(serverId, unit);
   }
   asfUnitSnapshot = { expiresAt: Date.now() + 2000, units };
   return units;
+}
+
+function runningAsfUnits() {
+  if (process.platform !== 'linux' || asfUnitSnapshot.expiresAt > Date.now()) return asfUnitSnapshot.units;
+  const result = spawnSync('systemctl', asfUnitListArgs, asfUnitListOptions);
+  return rememberAsfUnits(result.status === 0 ? result.stdout : '');
+}
+
+async function runtimeStatusSnapshot() {
+  const previous = asfUnitSnapshot;
+  if (process.platform !== 'linux' || previous.expiresAt > Date.now()) return previous.units;
+  if (!asfUnitRefresh) {
+    asfUnitRefresh = new Promise((resolve) => {
+      execFile('systemctl', asfUnitListArgs, asfUnitListOptions, (error, stdout) => {
+        const units = previous === asfUnitSnapshot ? rememberAsfUnits(error ? '' : stdout) : asfUnitSnapshot.units;
+        resolve(units);
+      });
+    }).finally(() => { asfUnitRefresh = null; });
+  }
+  return asfUnitRefresh;
 }
 
 function activeAsfUnit(serverId) {
@@ -149,7 +171,7 @@ function activeAsfUnit(serverId) {
 }
 
 function invalidateAsfUnitSnapshot() {
-  asfUnitSnapshot.expiresAt = 0;
+  asfUnitSnapshot = { expiresAt: 0, units: new Map() };
 }
 
 function signalSystemdUnit(unit, signal) {
@@ -192,9 +214,9 @@ function stopRecoveredAsfUnit(serverId, unit, force = false) {
   return { ok: true, message: force ? 'Recovered server process killed.' : 'Stop signal sent to recovered server.' };
 }
 
-function runtimeStatus(serverId) {
+function runtimeStatus(serverId, snapshot) {
   const id = Number(serverId);
-  return processes.has(id) || activeAsfUnit(id) ? 'online' : 'offline';
+  return processes.has(id) || (snapshot ? snapshot.has(id) : activeAsfUnit(id)) ? 'online' : 'offline';
 }
 
 function consoleLogs(serverId) {
@@ -255,7 +277,7 @@ function runtimeDetails(serverId) {
 }
 
 function assertCommandAvailable(command, args, message) {
-  const result = spawnSync(command, args, { encoding: 'utf8', windowsHide: true });
+  const result = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, timeout: 5000 });
   if (result.error || result.status !== 0) {
     throw new Error(message);
   }
@@ -319,8 +341,11 @@ function ensureRuntimeEnvironment(root) {
     cache: path.join(root, 'runtime', 'cache'),
     config: path.join(root, 'runtime', 'config'),
   };
-  for (const dir of Object.values(dirs)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const dir of [root, dirs.temp, dirs.natives, path.join(root, 'runtime'), dirs.cache, dirs.config]) {
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })) fs.mkdirSync(dir, { mode: 0o700 });
+    if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync(dir) !== dir) {
+      throw new Error('ASF runtime directories must be real directories inside the server storage.');
+    }
   }
   return dirs;
 }
@@ -328,10 +353,25 @@ function ensureRuntimeEnvironment(root) {
 function beginServerFileOperation(serverId) {
   const id = Number(serverId);
   if (!Number.isSafeInteger(id) || id < 1) throw new Error('Invalid server ID.');
-  if (processes.has(id) || startingServers.has(id)) {
+  if (processes.has(id) || startingServers.has(id) || activeAsfUnit(id)) {
     throw new Error('Stop the server before using the file manager.');
   }
+  if (exclusiveFileOperations.has(id)) throw new Error('Another server storage operation is in progress.');
   return trackServerFileOperation(id);
+}
+
+function beginExclusiveServerFileOperation(serverId) {
+  const id = Number(serverId);
+  if (fileOperations.has(id)) throw new Error('Wait for the active file operation to finish.');
+  const release = beginServerFileOperation(id);
+  exclusiveFileOperations.add(id);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    exclusiveFileOperations.delete(id);
+    release();
+  };
 }
 
 function beginLiveServerFileOperation(serverId) {
@@ -363,6 +403,7 @@ function startServer(server, software, options = {}) {
   if (fileOperations.has(serverId) || startingServers.has(serverId)) {
     throw new Error('Server cannot start while a file-manager operation is active.');
   }
+  if (server.install_status === 'installing') throw new Error('Wait for the current software installation to finish.');
   startingServers.add(serverId);
   try {
     return launchServer(server, software, options);
@@ -382,26 +423,25 @@ function launchServer(server, software, options = {}) {
   const runtimeEnv = ensureRuntimeEnvironment(root);
   appendLog(serverId, `[NexusPanel] Working directory: ${root}`);
   const executable = server.executable_path;
+  if (!executable.startsWith(`${root}${path.sep}`) || fs.realpathSync(executable) !== executable || !fs.lstatSync(executable).isFile()) {
+    throw new Error('Server executable must be a regular file inside its server directory.');
+  }
   const totalCpuCores = hostCpuCount();
   const dbMemoryMb = Math.max(256, Math.round(Number(server.max_memory_mb) || 1024));
   const dbCpuCores = Math.max(1, Math.min(totalCpuCores, Math.round(Number(server.cpu_cores) || 1)));
   let command;
   let args;
-  const launchExecutablePaths = [executable];
+  const launchExecutablePaths = [];
 
   if (software.key === 'java-vanilla' || software.key === 'paper' || software.key === 'purpur' || software.key === 'fabric') {
     const requiredMajor = requiredJavaMajorForMinecraftVersion(server.software_version || 'latest');
     const bundledJava = bundledJavaBinary(root, requiredMajor);
-    const javaMajor = installedJavaMajor();
     if (!bundledJava) {
-      assertCommandAvailable(
-        'java',
-        ['-version'],
-        'Java runtime was not found in PATH. Install Java 21+ (Linux: apt install -y openjdk-21-jre-headless) then restart the server.',
-      );
-    }
-    if (!bundledJava && javaMajor && requiredMajor > javaMajor) {
-      throw new Error(`${software.name} ${server.software_version || 'latest'} requires Java ${requiredMajor}, but this VPS is running Java ${javaMajor}. Reinstall with an older Minecraft version or install Java ${requiredMajor}+ on the VPS.`);
+      const javaMajor = installedJavaMajor();
+      if (!javaMajor) throw new Error(`System Java was not found. Install Java ${requiredMajor}+ or reinstall the server software to restore bundled Java.`);
+      if (requiredMajor > javaMajor) {
+        throw new Error(`${software.name} ${server.software_version || 'latest'} requires Java ${requiredMajor}, but this VPS is running Java ${javaMajor}. Reinstall with an older Minecraft version or install Java ${requiredMajor}+ on the VPS.`);
+      }
     }
     command = bundledJava || 'java';
     if (bundledJava) {
@@ -430,19 +470,26 @@ function launchServer(server, software, options = {}) {
     ];
     appendLog(serverId, `[NexusPanel] Java heap capped at ${heapMaxMb} MB with ${nativeReserveMb} MB reserved for threads, code cache, buffers, and kernel-accounted memory.`);
   } else if (software.key === 'pocketmine') {
-    const header = fs.readFileSync(executable, { encoding: 'utf8', flag: 'r' }).slice(0, 80);
+    const header = Buffer.alloc(80);
+    const file = fs.openSync(executable, 'r');
+    try { fs.readSync(file, header, 0, header.length, 0); }
+    finally { fs.closeSync(file); }
     if (!header.includes('<?php')) {
       throw new Error('PocketMine file is not a valid PHAR. Reinstall PocketMine from the Software tab.');
     }
     const runtimeMetaPath = path.join(root, 'runtime', 'pocketmine-php.json');
     let phpBinary = 'php';
     if (fs.existsSync(runtimeMetaPath)) {
-      phpBinary = JSON.parse(fs.readFileSync(runtimeMetaPath, 'utf8')).phpBinary || phpBinary;
-    }
-    if (path.isAbsolute(phpBinary)) launchExecutablePaths.push(phpBinary);
-    const phpCheck = spawnSync(phpBinary, ['-v'], { windowsHide: true, encoding: 'utf8' });
-    if (phpCheck.error || phpCheck.status !== 0) {
-      throw new Error('PocketMine bundled PHP is missing or broken. Reinstall PocketMine from the Software tab.');
+      const saved = JSON.parse(fs.readFileSync(runtimeMetaPath, 'utf8')).phpBinary;
+      const runtimeDir = path.join(root, 'runtime', 'pocketmine-php');
+      const real = typeof saved === 'string' && fs.existsSync(saved) ? fs.realpathSync(saved) : '';
+      if (!real.startsWith(`${runtimeDir}${path.sep}`) || !fs.statSync(real).isFile()) {
+        throw new Error('Bundled PocketMine PHP is missing or invalid. Reinstall PocketMine from the Software tab.');
+      }
+      phpBinary = real;
+      launchExecutablePaths.push(phpBinary);
+    } else {
+      assertCommandAvailable('php', ['-v'], 'System PHP is missing. Reinstall PocketMine from the Software tab.');
     }
     command = phpBinary;
     args = [executable, '--no-wizard', '--disable-ansi'];
@@ -476,7 +523,6 @@ function launchServer(server, software, options = {}) {
     envCache: runtimeEnv.cache,
     envConfig: runtimeEnv.config,
     launchCommand: path.isAbsolute(command) ? command : '',
-    launchExecutable: executable,
     extraExecutablePaths: launchExecutablePaths,
   };
   appendLog(serverId, `[NexusPanel] ASF allocation enforced from database: ${dbMemoryMb} MB RAM, ${dbCpuCores} CPU core(s).`);
@@ -984,10 +1030,13 @@ module.exports = {
   appendLog,
   beginLiveServerFileOperation,
   beginServerFileOperation,
+  beginExclusiveServerFileOperation,
   consoleLogs,
+  ensureRuntimeEnvironment,
   killServer,
   runtimeDetails,
   runtimeStatus,
+  runtimeStatusSnapshot,
   sendCommand,
   subscribeConsole,
   trackPlayerLine,

@@ -194,7 +194,7 @@
         <section class="view-section" id="view-files" hidden>
           <div class="surface tool-surface">
             <div class="section-head"><div><p class="eyebrow">Files</p><h2>Server file manager</h2></div></div>
-            <p class="plugin-note" id="fileLiveNotice" hidden>The server is running, but all user-managed files remain available here. Live edits, uploads, moves, or deletes can conflict with files the game is using; back up important data first. Some changes require a plugin reload or server restart to take effect.</p>
+            <p class="plugin-note" id="fileLiveNotice" hidden>The server is running. Stop it before extracting an archive. Live edits, uploads, moves, or deletes can conflict with files the game is using. Back up important data first.</p>
             <div class="file-search-panel">
               <div class="file-search-label">
                 <label for="fileSearch">Search files</label>
@@ -266,7 +266,7 @@
                 <button class="secondary" type="button" data-action="file-find-next">Next</button>
                 <small id="fileEditorFindStatus" aria-live="polite"></small>
               </div>
-              <textarea name="content" spellcheck="false"></textarea>
+              <textarea name="content" aria-label="File contents" spellcheck="false"></textarea>
               <div class="server-actions">
                 <button type="submit">Save file</button>
                 <button class="danger" type="button" data-action="file-delete">Delete</button>
