@@ -2,14 +2,15 @@
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {Readable,Transform}=require('node:stream');
 const {pipeline}=require('node:stream/promises');
-const {spawn,execFile}=require('node:child_process');
-const execFileAsync=require('node:util').promisify(execFile);
+const {spawn}=require('node:child_process');
+const {resolveInvocation}=require('./ai_child_lifecycle');
 const VERSION='1.19.5';
 const builds={x64:{name:'opencode-linux-x64-baseline',integrity:'9kA+st3XXtCXMPx5f3Ld1u19uoHTO2u2Btt8a2cqhJ4GIqVbD1mXLevj3LHFEmtuQoFGk+UstGnl38sCqXj5sQ==',bytes:214386864},arm64:{name:'opencode-linux-arm64',integrity:'u2HFRI6v1nNMVKiV34An8XrGBxJeZ+RCg2tYu3SqlGODKqKsr5RoEbaX1tnsfGb+rETh9AJVX9kS8dSZXPufsA==',bytes:211209208}};
 function buildForHost(){return process.platform==='linux'&&process.report?.getReport().header.glibcVersionRuntime?builds[process.arch]:null;}
 function managedPath(dataDir){return path.resolve(dataDir,'opencode-cli','opencode');}
 function executable(dataDir){const managed=managedPath(dataDir);return process.env.NEXUSPANEL_OPENCODE_EXECUTABLE||(fs.existsSync(managed)?managed:'opencode');}
-async function inspect(binary){try{const opts={timeout:15000,maxBuffer:128*1024,windowsHide:true};const version=(await execFileAsync(binary,['--version'],opts)).stdout.trim();const result=await execFileAsync(binary,['run','--help'],opts);const help=result.stdout+'\n'+result.stderr;return {installed:true,version,compatible:['--format','--model','--thinking','--dir','--pure','--auto','--session'].every(flag=>help.includes(flag))};}catch{return {installed:false,compatible:false,version:null};}}
+function capture(binary,args,timeout=15000){return new Promise((resolve,reject)=>{const invocation=resolveInvocation(binary,args);const child=spawn(invocation.file,invocation.args,{stdio:['ignore','pipe','pipe'],windowsHide:true});let stdout='',stderr='',size=0,settled=false;const finish=(error)=>{if(settled)return;settled=true;clearTimeout(timer);if(error)reject(error);else resolve({stdout,stderr});};const timer=setTimeout(()=>{try{child.kill();}catch{}finish(new Error('Timed out.'));},timeout);timer.unref?.();const collect=(stream,chunk)=>{size+=chunk.length;if(size>128*1024){try{child.kill();}catch{}finish(new Error('Output exceeded limit.'));return;}if(stream==='out')stdout+=chunk;else stderr+=chunk;};child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');child.stdout.on('data',chunk=>collect('out',chunk));child.stderr.on('data',chunk=>collect('err',chunk));child.once('error',finish);child.once('close',code=>finish(code===0?null:new Error('Exited with code '+code+'.')));});}
+async function inspect(binary){try{const version=(await capture(binary,['--version'])).stdout.trim();const result=await capture(binary,['run','--help']);const help=result.stdout+'\n'+result.stderr;return {installed:true,version,compatible:['--format','--model','--thinking','--dir','--pure','--auto','--session'].every(flag=>help.includes(flag))};}catch{return {installed:false,compatible:false,version:null};}}
 function bounded(limit,onChunk=()=>{}){let size=0;return new Transform({transform(chunk,encoding,done){size+=chunk.length;if(size>limit)return done(new Error('OpenCode artifact exceeds expected size.'));onChunk(chunk,size);done(null,chunk);}});}
 async function install(dataDir,{signal,onProgress=()=>{},fetchImpl=globalThis.fetch}={}){
   const build=buildForHost();if(!build)throw new Error('Managed OpenCode installation supports glibc Linux x64 and arm64.');

@@ -17,7 +17,7 @@ function executeTextTool(name, args) {
       catch { return { valid: false, error: 'Invalid JSON syntax.' }; }
     }
     case 'extract_text_lines': {
-      const input = lines(args.text), { start, end } = args;
+      const input = lines(args.text), start = args.start === undefined ? 1 : args.start, end = args.end === undefined ? start + 199 : args.end;
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end - start >= 500) throw new Error('Select an inclusive range of up to 500 lines.');
       const output = []; let size = 0;
       for (let i = start - 1; i < Math.min(end, input.length); i++) {

@@ -1862,7 +1862,7 @@ const hashWorkerPending = new Map();
 function ensureHashWorker() {
   if (hashWorker || typeof Worker === 'undefined') return hashWorker;
   try {
-    hashWorker = new Worker('/js/hash-worker.js?v=1.0.9');
+    hashWorker = new Worker('/js/hash-worker.js?v=1.1.2');
     hashWorker.addEventListener('message', (event) => {
       const { id, hash, error } = event.data || {};
       const pending = hashWorkerPending.get(id);
@@ -3633,11 +3633,11 @@ function renderSettings() {
       </div>
       <label class="switch"><input name="repairAgentTerminalEnabled" type="checkbox" ${settings.repairAgentTerminalEnabled ? 'checked' : ''}><span></span>Terminal diagnostics</label>
       <label class="switch"><input type="checkbox" data-nexus-neural-graph-toggle ${localStorage.getItem('nexusNeuralGraph') === '1' ? 'checked' : ''}><span></span>Show live neural graph in Security</label>
-      <label>Panel version <input readonly value="${escapeHtml(settings.version || '1.0.9')}"></label>
+        <label>Panel version <input readonly value="${escapeHtml(settings.version || '1.1.2')}"></label>
       <label>Visible servers before scrolling <input name="serverSwitcherVisibleCount" type="number" min="1" max="20" value="${Number(settings.serverSwitcherVisibleCount || 3)}"></label>
       <label>Maximum backup file size (GB) <input name="maxBackupSizeGb" type="number" min="1" max="100" value="${Number(settings.maxBackupSizeGb || 20)}"><small>Applies to manual and automatic archives. The limit is enforced while writing, and incomplete oversized files are removed.</small></label>
       <label>Update source <input readonly value="${escapeHtml(settings.updateRepo || '')}"></label>
-      <label>Update tag <input name="updateTargetTag" value="${escapeHtml(settings.updateTag || '')}" placeholder="v1.0.9"></label>
+        <label>Update tag <input name="updateTargetTag" value="${escapeHtml(settings.updateTag || '')}" placeholder="v1.1.2"></label>
       <label>Public panel URL <input name="publicBaseUrl" type="url" value="${escapeHtml(settings.publicBaseUrl || '')}" placeholder="https://panel.example.com"></label>
       <div class="settings-group">
         <strong>World converter</strong>
@@ -4026,10 +4026,25 @@ document.addEventListener('submit', async (event) => {
             }
             if (event === 'error') {const error=new Error(data.error || 'AI request failed.');error.terminal=true;throw error;}
           };
+          let started = false, reposted = false;
           for (let attempt=0;!finished;attempt++) {
             let reader;
             try {
-              const response=await fetch(attempt===0?'/api/ai/chat/stream':resumeUrl+'?after='+cursor,{method:attempt===0?'POST':'GET',credentials:'include',cache:'no-store',headers,body:attempt===0?body:undefined,signal:controller.signal});
+              let response;
+              if (!started) {
+                // A POST is only retried when no turn exists yet. Once a POST has
+                // been dispatched, reconnect with GET so the server can replay missed events.
+                started = true;
+                response=await fetch('/api/ai/chat/stream',{method:'POST',credentials:'include',cache:'no-store',headers,body,signal:controller.signal});
+              } else {
+                response=await fetch(resumeUrl+'?after='+cursor,{method:'GET',credentials:'include',cache:'no-store',headers,signal:controller.signal});
+                if(response.status===404&&!reposted){
+                  // The first POST never created a turn (network failure, proxy 5xx, etc.).
+                  // Re-send it once with the same resumeId and a fresh event cursor.
+                  reposted=true;cursor=0;
+                  response=await fetch('/api/ai/chat/stream',{method:'POST',credentials:'include',cache:'no-store',headers,body,signal:controller.signal});
+                }
+              }
               if(!response.ok){const data=await response.json().catch(()=>({}));const error=new Error(data.error||'AI request failed ('+response.status+')');error.status=response.status;error.terminal=response.status<500;throw error;}
               if(!response.body||!response.headers.get('content-type')?.includes('text/event-stream')){const error=new Error('AI streaming unavailable. Check reverse proxy.');error.terminal=true;throw error;}
               reader=response.body.getReader();const decoder=new TextDecoder();let buffer='';

@@ -13,13 +13,13 @@ async function inspect(name,args,{resolve,visible,editable,signal}){
   }
   async function children(dir){return (await fs.promises.readdir(dir.absolute,{withFileTypes:true})).filter(e=>!e.isSymbolicLink()&&(e.isFile()||e.isDirectory())&&visible(path.posix.join(dir.relative,e.name)));}
   if(name==='list_files_page'){
-    const offset=int(args.offset,0,1000000),limit=int(args.limit,1,100);
+    const offset=int(args.offset??0,0,1000000),limit=int(args.limit??100,1,100);
     const entries=(await children(target)).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);const page=entries.slice(offset,offset+limit).map(e=>({name:e.name,type:e.isDirectory()?'directory':'file'}));return {path:target.relative,total:entries.length,entries:page,nextOffset:offset+page.length<entries.length?offset+page.length:null};
   }
   if(name==='hash_server_text'){const bytes=await read(target.relative);return {path:target.relative,bytes:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};}
   if(name==='read_file'){const bytes=await read(target.relative),text=bytes.toString('utf8');return {path:target.relative,content:text.slice(0,16000),truncated:text.length>16000,sha256:crypto.createHash('sha256').update(bytes).digest('hex'),modifiedAt:bytes.modifiedAt};}
   if(name==='read_file_lines'){
-    const start=int(args.start,1,1000000),end=int(args.end,start,start+499),bytes=await read(target.relative),lines=bytes.toString('utf8').split(/\r\n|\n|\r/),sha256=crypto.createHash('sha256').update(bytes).digest('hex'),modifiedAt=bytes.modifiedAt;const output=[];let size=0;for(let i=start-1;i<Math.min(end,lines.length);i++){const row={line:i+1,text:lines[i]},n=Buffer.byteLength(JSON.stringify(row));if(size+n>12000)return {path:target.relative,totalLines:lines.length,sha256,modifiedAt,lines:output,truncated:true};size+=n;output.push(row);}return {path:target.relative,totalLines:lines.length,sha256,modifiedAt,lines:output,truncated:false};
+    const start=int(args.start??1,1,1000000),end=int(args.end??start+199,start,start+499),bytes=await read(target.relative),lines=bytes.toString('utf8').split(/\r\n|\n|\r/),sha256=crypto.createHash('sha256').update(bytes).digest('hex'),modifiedAt=bytes.modifiedAt;const output=[];let size=0;for(let i=start-1;i<Math.min(end,lines.length);i++){const row={line:i+1,text:lines[i]},n=Buffer.byteLength(JSON.stringify(row));if(size+n>12000)return {path:target.relative,totalLines:lines.length,sha256,modifiedAt,lines:output,truncated:true};size+=n;output.push(row);}return {path:target.relative,totalLines:lines.length,sha256,modifiedAt,lines:output,truncated:false};
   }
   if(name==='search_server_text'){
     const query=String(args.query||'');if(!query||query.length>200||/[\r\n]/.test(query))throw new Error('Enter a literal single-line query up to 200 characters.');
